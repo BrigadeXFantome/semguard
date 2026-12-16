@@ -1,0 +1,66 @@
+# Example semantic catalog for semguard V0.1.
+# Anything not declared here is unknown to the guard and will be rejected (fail-closed).
+schema_version: 1
+name: shop-demo
+revision: "2026-12-14"   # quoted on purpose: an unquoted date is not a string
+
+limits:
+  default_limit: 100     # added when the agent forgets a LIMIT
+  max_limit: 1000        # explicit larger LIMITs are capped
+
+tables:
+  users:
+    description: Customers of the shop.
+    scope: tenant
+    tenant_column: tenant_id
+    soft_delete_column: deleted_at
+    columns:
+      id:
+      tenant_id:
+      email: pii            # shorthand for {sensitivity: pii}
+      full_name: pii
+      phone: pii
+      country_code: public
+      created_at: { description: Account creation date }
+      deleted_at:
+
+  orders:
+    description: Customer orders.
+    scope: tenant
+    tenant_column: tenant_id
+    soft_delete_column: deleted_at
+    columns:
+      id:
+      tenant_id:
+      user_id:
+      status: public
+      total_amount: internal
+      gross_margin: restricted   # internal business data, not PII
+      created_at: { description: Order creation date (NOT the payment date) }
+      deleted_at:
+
+  payments:
+    description: Payments received for orders.
+    scope: tenant
+    tenant_column: tenant_id
+    soft_delete_column: deleted_at
+    columns:
+      id:
+      tenant_id:
+      order_id:
+      amount:
+      provider_token: restricted
+      created_at: { description: Payment date }
+      deleted_at:
+
+  countries:
+    description: Reference data shared by all tenants.
+    scope: global
+    columns:
+      code: public
+      name: public
+
+joins:
+  - { left: orders.user_id, right: users.id }
+  - { left: payments.order_id, right: orders.id }
+  - { left: users.country_code, right: countries.code }
