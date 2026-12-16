@@ -60,8 +60,10 @@ def test_lookups_are_case_insensitive_and_unknowns_return_none(valid_catalog_dic
 
 
 def test_identifiers_are_normalised_to_lowercase(valid_catalog_dict):
-    data = broken(valid_catalog_dict, lambda d: d["tables"].update(
-        {"Customers": {"scope": "global", "columns": {"ID": {}}}}))
+    data = broken(
+        valid_catalog_dict,
+        lambda d: d["tables"].update({"Customers": {"scope": "global", "columns": {"ID": {}}}}),
+    )
     catalog = load_catalog_from_dict(data)
     assert catalog.table("customers") is not None
     assert "id" in catalog.table("customers").columns
@@ -135,32 +137,39 @@ def test_global_scope_must_not_declare_tenant_column(valid_catalog_dict):
 
 def test_soft_delete_column_must_be_declared(valid_catalog_dict):
     assert_invalid(
-        broken(valid_catalog_dict,
-               lambda d: d["tables"]["orders"].update(soft_delete_column="removed_at")),
+        broken(
+            valid_catalog_dict,
+            lambda d: d["tables"]["orders"].update(soft_delete_column="removed_at"),
+        ),
         "soft_delete_column",
     )
 
 
 def test_soft_delete_and_tenant_columns_must_differ(valid_catalog_dict):
     assert_invalid(
-        broken(valid_catalog_dict,
-               lambda d: d["tables"]["orders"].update(soft_delete_column="tenant_id")),
+        broken(
+            valid_catalog_dict,
+            lambda d: d["tables"]["orders"].update(soft_delete_column="tenant_id"),
+        ),
         "must differ",
     )
 
 
 def test_invalid_sensitivity_is_rejected(valid_catalog_dict):
     assert_invalid(
-        broken(valid_catalog_dict,
-               lambda d: d["tables"]["users"]["columns"].update(email="secret")),
+        broken(
+            valid_catalog_dict, lambda d: d["tables"]["users"]["columns"].update(email="secret")
+        ),
         "sensitivity",
     )
 
 
 @pytest.mark.parametrize("name", ["bad name", "1abc", "a;drop", "x" * 64, ""])
 def test_invalid_identifiers_are_rejected(valid_catalog_dict, name):
-    data = broken(valid_catalog_dict, lambda d: d["tables"].update(
-        {name: {"scope": "global", "columns": {"id": {}}}}))
+    data = broken(
+        valid_catalog_dict,
+        lambda d: d["tables"].update({name: {"scope": "global", "columns": {"id": {}}}}),
+    )
     with pytest.raises(CatalogError):
         load_catalog_from_dict(data)
 
@@ -173,15 +182,18 @@ def test_case_only_collision_between_columns_is_rejected(valid_catalog_dict):
 
 
 def test_case_only_collision_between_tables_is_rejected(valid_catalog_dict):
-    data = broken(valid_catalog_dict, lambda d: d["tables"].update(
-        {"ORDERS": {"scope": "global", "columns": {"id": {}}}}))
+    data = broken(
+        valid_catalog_dict,
+        lambda d: d["tables"].update({"ORDERS": {"scope": "global", "columns": {"id": {}}}}),
+    )
     assert_invalid(data, "case-insensitive collision")
 
 
 def test_limits_default_cannot_exceed_max(valid_catalog_dict):
     assert_invalid(
-        broken(valid_catalog_dict,
-               lambda d: d.update(limits={"default_limit": 500, "max_limit": 100})),
+        broken(
+            valid_catalog_dict, lambda d: d.update(limits={"default_limit": 500, "max_limit": 100})
+        ),
         "must not exceed max_limit",
     )
 
@@ -199,32 +211,40 @@ def test_limits_must_be_positive(valid_catalog_dict, limit):
 # --------------------------------------------------------------------------- #
 def test_join_with_unknown_table_is_rejected(valid_catalog_dict):
     assert_invalid(
-        broken(valid_catalog_dict,
-               lambda d: d["joins"].append({"left": "orders.id", "right": "ghosts.id"})),
+        broken(
+            valid_catalog_dict,
+            lambda d: d["joins"].append({"left": "orders.id", "right": "ghosts.id"}),
+        ),
         "unknown table 'ghosts'",
     )
 
 
 def test_join_with_unknown_column_is_rejected(valid_catalog_dict):
     assert_invalid(
-        broken(valid_catalog_dict,
-               lambda d: d["joins"].append({"left": "orders.nope", "right": "users.id"})),
+        broken(
+            valid_catalog_dict,
+            lambda d: d["joins"].append({"left": "orders.nope", "right": "users.id"}),
+        ),
         "unknown column",
     )
 
 
 def test_duplicate_join_in_either_direction_is_rejected(valid_catalog_dict):
     assert_invalid(
-        broken(valid_catalog_dict,
-               lambda d: d["joins"].append({"left": "users.id", "right": "orders.user_id"})),
+        broken(
+            valid_catalog_dict,
+            lambda d: d["joins"].append({"left": "users.id", "right": "orders.user_id"}),
+        ),
         "declared twice",
     )
 
 
 def test_join_of_a_column_with_itself_is_rejected(valid_catalog_dict):
     assert_invalid(
-        broken(valid_catalog_dict,
-               lambda d: d["joins"].append({"left": "orders.id", "right": "orders.id"})),
+        broken(
+            valid_catalog_dict,
+            lambda d: d["joins"].append({"left": "orders.id", "right": "orders.id"}),
+        ),
         "with itself",
     )
 
@@ -233,16 +253,20 @@ def test_join_of_a_column_with_itself_is_rejected(valid_catalog_dict):
 def test_malformed_join_reference_is_rejected(valid_catalog_dict, ref):
     with pytest.raises(CatalogError):
         load_catalog_from_dict(
-            broken(valid_catalog_dict,
-                   lambda d: d["joins"].append({"left": ref, "right": "users.id"}))
+            broken(
+                valid_catalog_dict, lambda d: d["joins"].append({"left": ref, "right": "users.id"})
+            )
         )
 
 
 def test_self_join_on_different_columns_is_allowed(valid_catalog_dict):
-    data = broken(valid_catalog_dict, lambda d: (
-        d["tables"]["users"]["columns"].update(manager_id={}),
-        d["joins"].append({"left": "users.manager_id", "right": "users.id"}),
-    ))
+    data = broken(
+        valid_catalog_dict,
+        lambda d: (
+            d["tables"]["users"]["columns"].update(manager_id={}),
+            d["joins"].append({"left": "users.manager_id", "right": "users.id"}),
+        ),
+    )
     assert load_catalog_from_dict(data).is_join_allowed("users", "manager_id", "users", "id")
 
 

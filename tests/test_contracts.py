@@ -82,8 +82,17 @@ def test_verdict_status_is_ready_for_future_versions():
 
 
 def test_violation_codes_are_distinct_and_typed():
-    for code in ("PARSE_ERROR", "TENANT_MISMATCH", "PII_DENIED", "FORBIDDEN_JOIN",
-                 "FORBIDDEN_FUNCTION", "INTERNAL_ERROR"):
+    for code in (
+        "PARSE_ERROR",
+        "TENANT_MISMATCH",
+        "PII_DENIED",
+        "FORBIDDEN_JOIN",
+        "FORBIDDEN_FUNCTION",
+        "INTERNAL_ERROR",
+        "AMBIGUOUS_COLUMN",
+        "DUPLICATE_CTE",
+        "DUPLICATE_ALIAS",
+    ):
         assert ViolationCode(code).value == code
 
 

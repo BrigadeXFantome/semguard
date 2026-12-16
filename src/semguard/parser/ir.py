@@ -1,0 +1,205 @@
+"""Immutable internal representation of a parsed query.
+
+Design notes (why dataclasses, not pydantic): the IR is internal, never
+serialized, and holds live ``sqlglot`` node references for the rewriter
+(increment 5). Pydantic would try to validate/own those foreign objects;
+frozen dataclasses keep the hot path cheap. Equality is identity
+(``eq=False``): structural comparison of AST-backed objects would be both
+expensive and misleading.
+
+Consumers MUST treat the IR as read-only. The sqlglot tree reachable from
+``ParsedQuery.statement`` and ``Source.node`` is shared with the parse; the
+rewriter deep-copies it before any transformation.
+"""
+
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from typing import Literal
+
+from sqlglot import exp
+
+from semguard.catalog.models import SemanticCatalog, TableDef
+from semguard.contracts import Dialect
+
+SourceKind = Literal["catalog", "cte", "derived"]
+
+CLAUSE_NAMES = (
+    "select",
+    "where",
+    "join.on",
+    "join.using",
+    "group",
+    "having",
+    "qualify",
+    "windows",
+    "order",
+)
+
+
+@dataclass(frozen=True, eq=False)
+class CatalogColumn:
+    """One ultimate ``table.column`` a query reads, whatever the aliases."""
+
+    table: str
+    column: str
+
+    def __str__(self) -> str:
+        return f"{self.table}.{self.column}"
+
+
+@dataclass(frozen=True, eq=False)
+class Source:
+    """One FROM-clause source, resolved to a catalog table, CTE or subquery.
+
+    ``key`` is the referenceable name (alias, or the table/CTE name itself;
+    ``""`` for an anonymous derived table). ``node`` is the sqlglot node the
+    source came from (exp.Table or exp.Subquery), for inspection only.
+    ``recursive_anchor`` is set only for the self-reference of a recursive
+    CTE: lineage then follows the anchor branch's outputs.
+    """
+
+    key: str
+    kind: SourceKind
+    name: str | None  # catalog table name, or CTE name
+    catalog_table: TableDef | None
+    column_aliases: tuple[str, ...]  # renames from `t(a, b)`
+    scope_path: str | None  # for cte/derived: path of the sub-scope
+    recursive_anchor_path: str | None
+    node: exp.Expression
+
+
+@dataclass(frozen=True, eq=False)
+class ColumnUse:
+    """One column reference, resolved with its lineage through CTE chains.
+
+    ``node`` is the sqlglot node the use was derived from (exp.Column, or
+    the exp.Star that produced it for star expansions).
+    """
+
+    scope_path: str
+    clause: str
+    written: str  # as written, e.g. "o.user_id"
+    source_key: str | None  # None when resolved via a select alias or USING
+    resolved_scope_path: str  # where the source lives (outer scope if correlated)
+    catalog_columns: tuple[CatalogColumn, ...]  # ultimate lineage (may be empty)
+    correlated: bool
+    node: exp.Expression
+
+
+@dataclass(frozen=True, eq=False)
+class StarUse:
+    """A ``*`` occurrence: either a real expansion or ``COUNT(*)``."""
+
+    scope_path: str
+    clause: str
+    source_key: str | None  # None = all sources of the scope
+    expanded: tuple[str, ...]  # expanded column names (after EXCEPT)
+    excepted: tuple[str, ...]
+    count_only: bool
+    node: exp.Expression
+
+
+@dataclass(frozen=True, eq=False)
+class JoinEdge:
+    """One explicit JOIN as written (comma, CROSS, INNER, LEFT...).
+
+    The guard's connectivity/forbidden-join analysis (increment 4) uses
+    ``equi_predicates`` (scope-wide, including WHERE equi-joins) and
+    ``on_sources`` (all source keys appearing in the ON condition).
+    """
+
+    right_key: str
+    kind: str  # "comma" | "cross" | "inner" | "left" | "right" | "full"
+    using_columns: tuple[str, ...]
+    on_sources: tuple[str, ...]  # source keys referenced in the ON clause
+    node: exp.Join
+
+
+@dataclass(frozen=True, eq=False)
+class EquiJoinPredicate:
+    """An equality between two different sources (ON, WHERE or USING)."""
+
+    left_key: str
+    left_column: str
+    right_key: str
+    right_column: str
+    origin: str  # "on" | "where" | "using"
+
+
+@dataclass(frozen=True, eq=False)
+class OutputColumn:
+    """One output of a scope. ``name`` is None for non-referenceable expressions."""
+
+    name: str | None
+    quoted: bool  # quoted names only match exact-case references
+    catalog_columns: tuple[CatalogColumn, ...]
+
+
+@dataclass(frozen=True, eq=False)
+class LimitInfo:
+    """LIMIT clause of a scope: presence matters even when the value is dynamic."""
+
+    literal: int | None  # None = present but not a plain integer
+    dynamic: bool
+
+
+@dataclass(frozen=True, eq=False)
+class ScopeNode:
+    """One analyzed scope (root, CTE, subquery, derived table, union branch)."""
+
+    path: str  # "root", "cte:recent", "root/sq:1", "root/branch:2"
+    kind: str  # "root" | "cte" | "subquery" | "derived" | "setop_branch"
+    sources: tuple[Source, ...]  # FROM order
+    columns: tuple[ColumnUse, ...]
+    stars: tuple[StarUse, ...]
+    joins: tuple[JoinEdge, ...]
+    equi_predicates: tuple[EquiJoinPredicate, ...]
+    outputs: tuple[OutputColumn, ...]
+    limit: LimitInfo | None
+    children: tuple["ScopeNode", ...] = field(default=())
+
+
+@dataclass(frozen=True, eq=False)
+class ParsedQuery:
+    """Fully resolved query: the input of rules (increment 4)."""
+
+    sql: str
+    dialect: Dialect
+    catalog: SemanticCatalog
+    statement: exp.Expression  # sqlglot tree, shared with analysis
+    root: ScopeNode
+
+    # ------------------------------------------------------------------ #
+    # Convenience lookups for rules and tests
+    # ------------------------------------------------------------------ #
+    def iter_scopes(self) -> Iterator[ScopeNode]:
+        """All scope nodes, depth-first, parents before children."""
+        stack: list[ScopeNode] = [self.root]
+        while stack:
+            node = stack.pop()
+            yield node
+            stack.extend(reversed(node.children))
+
+    def scope(self, path: str) -> ScopeNode:
+        for node in self.iter_scopes():
+            if node.path == path:
+                return node
+        raise KeyError(path)
+
+    def catalog_columns(self) -> set[CatalogColumn]:
+        """Every catalog column the whole statement reads (all scopes, stars included)."""
+        read: set[CatalogColumn] = set()
+        for node in self.iter_scopes():
+            for use in node.columns:
+                read.update(use.catalog_columns)
+        return read
+
+    def tables_read(self) -> set[str]:
+        """Catalog tables the statement accesses: every FROM source, plus
+        every column lineage (a COUNT(*) still reads its table)."""
+        tables = {c.table for c in self.catalog_columns()}
+        for node in self.iter_scopes():
+            for source in node.sources:
+                if source.kind == "catalog" and source.name:
+                    tables.add(source.name)
+        return tables

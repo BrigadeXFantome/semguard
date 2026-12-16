@@ -1,1 +1,37 @@
-"""Implemented in a later increment (see README roadmap)."""
+"""Increment 3: AST parser (sqlglot tree -> semguard IR).
+
+Public API: :func:`parse_query` plus the IR and error types. Fail-closed:
+any query the parser cannot fully resolve raises :class:`ParseFailure`.
+"""
+
+from semguard.parser.analyzer import parse_query
+from semguard.parser.errors import ParseFailure
+from semguard.parser.ir import (
+    CatalogColumn,
+    ColumnUse,
+    EquiJoinPredicate,
+    JoinEdge,
+    LimitInfo,
+    OutputColumn,
+    ParsedQuery,
+    ScopeNode,
+    Source,
+    SourceKind,
+    StarUse,
+)
+
+__all__ = [
+    "CatalogColumn",
+    "ColumnUse",
+    "EquiJoinPredicate",
+    "JoinEdge",
+    "LimitInfo",
+    "OutputColumn",
+    "ParseFailure",
+    "ParsedQuery",
+    "ScopeNode",
+    "Source",
+    "SourceKind",
+    "StarUse",
+    "parse_query",
+]
