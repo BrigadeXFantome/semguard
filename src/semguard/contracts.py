@@ -93,6 +93,9 @@ class ViolationCode(StrEnum):
     # Tenant isolation
     TENANT_MISMATCH = "TENANT_MISMATCH"
     TENANT_UNVERIFIABLE = "TENANT_UNVERIFIABLE"
+    # Soft delete and resource guards
+    SOFT_DELETE_TAMPER = "SOFT_DELETE_TAMPER"
+    LIMIT_UNVERIFIABLE = "LIMIT_UNVERIFIABLE"
     # Data sensitivity
     PII_DENIED = "PII_DENIED"
     SENSITIVE_COLUMN_DENIED = "SENSITIVE_COLUMN_DENIED"

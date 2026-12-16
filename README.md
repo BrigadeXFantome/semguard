@@ -10,13 +10,15 @@ Verdicts: `ALLOW`, `REWRITE`, `CLARIFY`, `APPROVAL_REQUIRED`, `REJECT` (fail-clo
 | 1 | Repo skeleton + typed contracts (`contracts.py`) | done |
 | 2 | Semantic catalog schema + strict YAML loader (`catalog/`) | done |
 | 3 | AST parser (scopes, CTE, aliases, joins) | done |
-| 4 | Rules (tenant, PII/sensitivity, joins, functions) | next |
-| 5 | AST rewriter (tenant, soft-delete, LIMIT; idempotent) | |
+| 4 | Rules (tenant, soft-delete, PII/sensitivity, joins, functions, limits) | done |
+| 5 | AST rewriter (tenant, soft-delete, LIMIT; idempotent) | next |
 | 6 | Engine (REJECT > REWRITE > ALLOW) + audit trace | |
 | 7 | Red-Team suite + latency benchmark | |
 
 Foundation verified (Python 3.12, pydantic 2.12, PyYAML 6.0.3, sqlglot 30,
-pytest 9): 221 tests green, `ruff check .` clean, `mypy src` (strict) clean.
+pytest 9): 335 tests green, `ruff check .` clean, `mypy src` (strict) clean.
+Rule red-team: 13/13 independent probes blocked or rewritable, 0 fail-open;
+parser red-team regression: 26/26 still fail-closed.
 
 ## Dev setup
 
@@ -93,3 +95,53 @@ pytest
   is a flat fold over the FROM sources: with a comma join mixed into a USING join, the
   exposed column order can differ from the real server's output, but the lineage never
   under-approximates (fail-closed in the safe direction).
+
+## Decisions log (V0.1, increment 4 — rules)
+
+- **Facts -> findings, never verdicts**: `evaluate_rules(parsed, actor)` returns a `RuleReport`
+  (violations + rewrite intents + trace notes), fully deterministic in order. The engine
+  (increment 6) folds it into a verdict; the rewriter (increment 5) applies intents.
+- **New parser facts (additive)**: `PredicateFact` (comparisons / IN / IS NULL from WHERE and
+  JOIN ON only, with top-level-conjunct, negation, RHS kind), `FunctionUse` (canonical names:
+  typed sqlglot classes via their SQL name, e.g. `date_trunc` -> `timestamp_trunc`; `Anonymous`
+  keeps the written name), per-position star lineage, and equi-join sides carrying catalog
+  lineage + scope + top-level flag. `CatalogColumn` became a value type (structural equality):
+  lineage matching needs `orders.tenant_id == orders.tenant_id`, not identity.
+- **R-TENANT-001**: every scope reading a tenant table must enforce a **top-level literal
+  equality** on the tenant column equal to the actor's tenant (unquoted literal text, so `'t1'`
+  and `t1` both compare as `t1`; `T1` does NOT). WHERE conjuncts always qualify; ON conjuncts
+  qualify only where they filter that source (INNER: both sides, LEFT: right side, RIGHT: left
+  side, FULL: none). Classification: different literal -> `TENANT_MISMATCH` (CRITICAL);
+  OR-nested / negated / param / function / subquery RHS / other operator / IN ->
+  `TENANT_UNVERIFIABLE` (HIGH); a valid-position miss (e.g. left side of LEFT JOIN) or nothing
+  at all -> `AddTenantFilter` intent. Predicates in HAVING/QUALIFY are invisible to the rule
+  (absent -> rewrite). A USING-merged filter covers every provider of the merged column.
+  `bypass_tenant` skips the checks and leaves a trace note for the audit.
+- **R-SOFTDEL-001**: same positions for `<col> IS NULL` (tenant AND global tables;
+  `bypass_tenant` does NOT skip it). `IS NOT NULL`, any other operator, negation or OR-nested
+  IS NULL -> `SOFT_DELETE_TAMPER` (new code, MEDIUM); absent or non-filtering ON position ->
+  `AddSoftDeleteFilter` intent.
+- **R-PII-001 / R-SENS-001 / R-STAR-001**: sensitivity follows the ultimate lineage, so
+  laundering through CTE chains, derived tables, UNION branches, CASE, ORDER BY, GROUP BY or
+  window frames is caught. Explicit unreadable column -> `PII_DENIED` /
+  `SENSITIVE_COLUMN_DENIED` (HIGH); a star expansion exposing one -> `SELECT_STAR_SENSITIVE`
+  (per star, its own hint: stop selecting `*`). `COUNT(*)` reads no column values -> never a
+  sensitivity violation. `bypass_tenant` grants no sensitivity.
+- **R-JOIN-001 / R-CART-001**: every cross-table equality - wherever it sits, however nested -
+  must be declared in the catalog (direction-insensitive); self-joins cross no boundary and
+  need none; unresolved (opaque) lineage -> `FORBIDDEN_JOIN` (fail-closed). Connectivity: the
+  sources of a scope must form one graph through TOP-LEVEL equality predicates (ON/WHERE/USING);
+  comma/CROSS joins, theta joins and OR-nested equalities -> `CARTESIAN_JOIN` (MEDIUM).
+  Correlated outer sources do not count (they are checked in their own scope).
+- **R-FUNC-001**: closed allowlist of read-only functions, default deny (`pg_sleep`, `dblink`,
+  `current_setting`, `nextval`, `version()`, user UDFs... all rejected). `AND`/`OR`/`EXISTS`
+  are structural in sqlglot and excluded from collection; `||` and `LIKE` are operators, not
+  calls; JSON/array operators are functions under the hood and default-deny (documented).
+- **R-LIMIT-001**: outermost query only (inner LIMITs bound branches, not the client result).
+  No LIMIT -> `AddLimit(default_limit)`; literal > `max_limit` -> `CapLimit(max_limit)`;
+  dynamic LIMIT (parameter/expression) -> `LIMIT_UNVERIFIABLE` (new code, fail-closed on the
+  resource guard).
+- **Known limits (increment 4)**: OFFSET is unguarded (a documentable V0.2 rule); a tenant
+  literal filter inside a subquery does NOT isolate the outer table (the filter must live where
+  the read happens - by design); the engine may later collapse duplicate intents from
+  equivalent scopes.

@@ -31,7 +31,16 @@ Semantics implemented (V0.1, verified against sqlglot 30.40):
   under-approximated); ``COUNT(*)`` is a row count, not an expansion;
   star REPLACE is unsupported, and ``* EXCEPT`` must name existing
   columns;
-- equi-join predicates are extracted from ON, WHERE and USING clauses.
+- stars expand with per-position lineage (``StarUse.expanded_lineage``);
+- filter predicates (comparisons, IN, IS NULL) are collected from WHERE and
+  JOIN ON clauses as ``PredicateFact`` (top-level conjunct, negation, RHS
+  kind); other clause positions (HAVING, QUALIFY, ...) are invisible to the
+  tenant / soft-delete rules - fail-closed, the rules then rewrite;
+- function calls are collected per scope with canonical names
+  (``FunctionUse``) for the allowlist rule;
+- equi-join predicates carry each side's catalog lineage and scope, plus
+  whether the equality is a top-level conjunct (OR-nested equalities do
+  not connect sources for the cartesian analysis).
 """
 
 from __future__ import annotations
@@ -48,10 +57,12 @@ from semguard.parser.ir import (
     CatalogColumn,
     ColumnUse,
     EquiJoinPredicate,
+    FunctionUse,
     JoinEdge,
     LimitInfo,
     OutputColumn,
     ParsedQuery,
+    PredicateFact,
     ScopeNode,
     Source,
     SourceKind,
@@ -103,6 +114,19 @@ _JOIN_ARGS_ALLOWED = frozenset({"this", "on", "using", "kind", "side"})
 _CTE_ARGS_ALLOWED = frozenset({"this", "alias"})
 
 _DIALECTS = frozenset({"postgres", "duckdb", "snowflake"})
+
+_COMPARISON_OPS: dict[type[exp.Expression], str] = {
+    exp.EQ: "eq",
+    exp.NEQ: "neq",
+    exp.GT: "gt",
+    exp.GTE: "gte",
+    exp.LT: "lt",
+    exp.LTE: "lte",
+}
+
+# Nodes a predicate walk never descends into: their columns belong to a
+# child scope (resolved there) or they are classified as a whole (subquery).
+_PRED_SKIP = (exp.Select, exp.Subquery, exp.Exists, exp.SetOperation)
 
 _CLAUSE_FALLBACK_TO_OUTPUTS = frozenset({"group", "having", "qualify", "windows"})
 
@@ -165,6 +189,9 @@ class _MScope:
         self.limit: LimitInfo | None = None
         self.use_by_node: dict[int, ColumnUse] = {}
         self.eq_candidates: list[tuple[exp.EQ, str]] = []
+        self.predicates: list[PredicateFact] = []
+        self.functions: list[FunctionUse] = []
+        self.fact_by_node: dict[int, PredicateFact] = {}
         # CTE container state (kind == "cte")
         self.cte_name: str | None = None
         self.cte_alias_columns: tuple[str, ...] | None = None
@@ -733,6 +760,7 @@ class _Analyzer:
         for projection in select.expressions:
             self._select_expression(m, projection)
         self._region(m, select.args.get("where"), "where")
+        self._collect_predicates(m, select.args.get("where"), "where", None)
         self._region(m, select.args.get("group"), "group")
         self._region(m, select.args.get("having"), "having")
         self._region(m, select.args.get("qualify"), "qualify")
@@ -871,6 +899,7 @@ class _Analyzer:
                 excepted=tuple(sorted(excepted)),
                 count_only=False,
                 node=star,
+                expanded_lineage=tuple(output.catalog_columns for output, _ in rows),
             )
         )
 
@@ -917,9 +946,10 @@ class _Analyzer:
 
     # -- joins ------------------------------------------------------------
     def _walk_joins(self, m: _MScope) -> None:
-        for join, right_key in m.raw_joins:
+        for index, (join, right_key) in enumerate(m.raw_joins):
             before = len(m.columns)
             self._region(m, join.args.get("on"), "join.on")
+            self._collect_predicates(m, join.args.get("on"), "join.on", index)
             self._record_using(m, join, right_key)
             on_sources = sorted(
                 {
@@ -991,6 +1021,11 @@ class _Analyzer:
                         right_key=right_key,
                         right_column=key,
                         origin="using",
+                        left_catalog=self._lineage_through(m, partner, key, m),
+                        right_catalog=self._lineage_through(m, right, key, m),
+                        left_scope_path=m.path,
+                        right_scope_path=m.path,
+                        top_level=True,
                     )
                 )
 
@@ -1031,6 +1066,17 @@ class _Analyzer:
             if isinstance(node, exp.EQ):
                 m.eq_candidates.append((node, clause))
                 continue
+            # Structural connectives (AND/OR/XOR, EXISTS) are Func subclasses
+            # in sqlglot but not calls: only real calls feed the allowlist.
+            if isinstance(node, exp.Func) and not isinstance(node, (exp.Connector, exp.Exists)):
+                m.functions.append(
+                    FunctionUse(
+                        scope_path=m.path,
+                        clause=clause,
+                        name=self._func_name(node),
+                        node=node,
+                    )
+                )
             if isinstance(node, exp.Column):
                 if node.args.get("db") is not None or node.args.get("catalog") is not None:
                     raise self._fail(
@@ -1062,6 +1108,7 @@ class _Analyzer:
                     excepted=(),
                     count_only=True,
                     node=star,
+                    expanded_lineage=(),
                 )
             )
             return
@@ -1392,6 +1439,7 @@ class _Analyzer:
                 continue
             if m.source_keys(left_use) == m.source_keys(right_use):
                 continue
+            fact = m.fact_by_node.get(id(eq))
             edges.append(
                 EquiJoinPredicate(
                     left_key=left_use.source_key,
@@ -1399,9 +1447,201 @@ class _Analyzer:
                     right_key=right_use.source_key,
                     right_column=_norm(right.this),
                     origin="on" if clause == "join.on" else clause,
+                    left_catalog=left_use.catalog_columns,
+                    right_catalog=right_use.catalog_columns,
+                    left_scope_path=left_use.resolved_scope_path,
+                    right_scope_path=right_use.resolved_scope_path,
+                    top_level=fact.top_level if fact is not None else False,
                 )
             )
         return edges
+
+    # -- filter predicates and functions ---------------------------------
+    @staticmethod
+    def _func_name(node: exp.Func) -> str:
+        """Canonical lowercase name: typed classes use their SQL name
+        (``date_trunc`` -> ``timestamp_trunc``), ``Anonymous`` calls keep the
+        written name (``pg_sleep``, user-defined functions)."""
+        if isinstance(node, exp.Anonymous):
+            return str(node.this).lower()
+        return type(node).sql_name().lower()
+
+    def _collect_predicates(
+        self,
+        m: _MScope,
+        expr: exp.Expression | None,
+        clause: str,
+        join_index: int | None,
+    ) -> None:
+        """Collect simple filter predicates (comparison / IN / IS NULL).
+
+        Only direct AND conjuncts can filter rows: anything under OR, NOT or
+        inside another expression is recorded with ``top_level=False`` so the
+        rules reject it as unverifiable (fail-closed). Columns inside these
+        regions were already resolved by ``_region`` (``use_by_node``);
+        subquery bodies are skipped (child scopes resolve their own).
+        """
+        while isinstance(expr, exp.Where):  # WHERE wraps the condition tree
+            expr = expr.this
+        if expr is None:
+            return
+
+        def walk(node: exp.Expression, top: bool, negated: bool) -> None:
+            if isinstance(node, _PRED_SKIP):
+                return
+            if isinstance(node, exp.And):
+                walk(node.this, top, negated)
+                walk(node.expression, top, negated)
+                return
+            if isinstance(node, exp.Paren):
+                walk(node.this, top, negated)
+                return
+            if isinstance(node, exp.Or):
+                walk(node.this, False, negated)
+                walk(node.expression, False, negated)
+                return
+            if isinstance(node, exp.Not):
+                walk(node.this, top, not negated)
+                return
+            if isinstance(node, exp.Is):
+                if isinstance(node.this, exp.Column) and isinstance(node.expression, exp.Null):
+                    self._record_is(m, node, clause, join_index, top, negated)
+                    return
+                for child in _child_expressions(node):
+                    walk(child, False, negated)
+                return
+            op = _COMPARISON_OPS.get(type(node))
+            if op is not None:
+                self._record_comparison(m, node, op, clause, join_index, top, negated)
+                return
+            if isinstance(node, exp.In) and isinstance(node.this, exp.Column):
+                self._record_in(m, node, clause, join_index, top, negated)
+                return
+            for child in _child_expressions(node):
+                walk(child, False, negated)
+
+        walk(expr, True, False)
+
+    def _record_comparison(
+        self,
+        m: _MScope,
+        node: exp.Expression,
+        op: str,
+        clause: str,
+        join_index: int | None,
+        top: bool,
+        negated: bool,
+    ) -> None:
+        left = node.args["this"]
+        right = node.args["expression"]
+        assert isinstance(left, exp.Expression) and isinstance(right, exp.Expression)
+        sides: list[tuple[exp.Column, exp.Expression]] = []
+        if isinstance(left, exp.Column):
+            sides.append((left, right))
+        if isinstance(right, exp.Column) and not (
+            isinstance(left, exp.Column) and id(left) == id(right)
+        ):
+            sides.append((right, left))
+        for column, other in sides:
+            use = m.use_by_node.get(id(column))
+            if use is None:
+                continue  # defensive: the column belongs to a child scope
+            rhs_kind, rhs_value = self._classify_rhs(other)
+            self._append_fact(
+                m, column, node, op, clause, join_index, top, negated, use, rhs_kind, rhs_value
+            )
+
+    def _record_in(
+        self,
+        m: _MScope,
+        node: exp.In,
+        clause: str,
+        join_index: int | None,
+        top: bool,
+        negated: bool,
+    ) -> None:
+        column = node.this
+        assert isinstance(column, exp.Column)
+        use = m.use_by_node.get(id(column))
+        if use is None:
+            return
+        rhs_kind = "subquery" if node.args.get("query") is not None else "list"
+        self._append_fact(
+            m, column, node, "in", clause, join_index, top, negated, use, rhs_kind, None
+        )
+
+    def _record_is(
+        self,
+        m: _MScope,
+        node: exp.Is,
+        clause: str,
+        join_index: int | None,
+        top: bool,
+        negated: bool,
+    ) -> None:
+        column = node.this
+        assert isinstance(column, exp.Column)
+        use = m.use_by_node.get(id(column))
+        if use is None:
+            return
+        # `IS NOT NULL` carries a `negate` arg on the Is node itself.
+        is_negated = negated or bool(node.args.get("negate"))
+        self._append_fact(
+            m, column, node, "is_null", clause, join_index, top, is_negated, use, "null", None
+        )
+
+    @staticmethod
+    def _classify_rhs(other: exp.Expression) -> tuple[str, str | None]:
+        """(kind, literal text) of a predicate's non-column side."""
+        if isinstance(other, (exp.Parameter, exp.Placeholder)):
+            return "param", other.name or "?"
+        if isinstance(other, exp.Boolean):
+            return "literal", str(other.this).lower()
+        if isinstance(other, exp.Literal):
+            return "literal", str(other.this)  # unquoted text: 't1' -> t1
+        if isinstance(other, exp.Null):
+            return "null", None
+        if isinstance(other, exp.Column):
+            return "column", None
+        if isinstance(other, exp.Func):
+            return "func", None
+        if isinstance(other, (exp.Subquery, exp.Select)):
+            return "subquery", None
+        return "other", None
+
+    def _append_fact(
+        self,
+        m: _MScope,
+        column: exp.Column,
+        node: exp.Expression,
+        op: str,
+        clause: str,
+        join_index: int | None,
+        top: bool,
+        negated: bool,
+        use: ColumnUse,
+        rhs_kind: str,
+        rhs_value: str | None,
+    ) -> None:
+        fact = PredicateFact(
+            scope_path=m.path,
+            clause=clause,
+            op=op,
+            negated=negated,
+            top_level=top,
+            source_key=use.source_key,
+            resolved_scope_path=use.resolved_scope_path,
+            column=_norm(column.this),
+            lineage=use.catalog_columns,
+            rhs_kind=rhs_kind,
+            rhs_value=rhs_value,
+            join_index=join_index,
+            written=node.sql(dialect=self.dialect),
+            node=node,
+        )
+        m.predicates.append(fact)
+        if id(node) not in m.fact_by_node:
+            m.fact_by_node[id(node)] = fact
 
     # -- freeze -------------------------------------------------------------
     def _freeze(self, m: _MScope) -> ScopeNode:
@@ -1415,6 +1655,8 @@ class _Analyzer:
             equi_predicates=tuple(m.equi),
             outputs=tuple(m.outputs),
             limit=m.limit,
+            predicates=tuple(m.predicates),
+            functions=tuple(m.functions),
             children=tuple(self._freeze(c) for c in m.children),
         )
 

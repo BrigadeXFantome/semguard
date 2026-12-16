@@ -36,9 +36,15 @@ CLAUSE_NAMES = (
 )
 
 
-@dataclass(frozen=True, eq=False)
+@dataclass(frozen=True)
 class CatalogColumn:
-    """One ultimate ``table.column`` a query reads, whatever the aliases."""
+    """One ultimate ``table.column`` a query reads, whatever the aliases.
+
+    A pure value (two strings): value equality and field hashing, unlike
+    the AST-backed IR nodes below (whose equality stays identity). The rule
+    layer matches lineage against wanted columns, so equality MUST be
+    structural here.
+    """
 
     table: str
     column: str
@@ -88,7 +94,13 @@ class ColumnUse:
 
 @dataclass(frozen=True, eq=False)
 class StarUse:
-    """A ``*`` occurrence: either a real expansion or ``COUNT(*)``."""
+    """A ``*`` occurrence: either a real expansion or ``COUNT(*)``.
+
+    ``expanded_lineage`` is parallel to ``expanded``: the ultimate catalog
+    columns each exposed position reads (empty for COUNT(*), which reads no
+    column values). The sensitivity rule relies on it to catch stars that
+    would expose columns the actor may not read.
+    """
 
     scope_path: str
     clause: str
@@ -97,6 +109,7 @@ class StarUse:
     excepted: tuple[str, ...]
     count_only: bool
     node: exp.Expression
+    expanded_lineage: tuple[tuple[CatalogColumn, ...], ...] = ()
 
 
 @dataclass(frozen=True, eq=False)
@@ -117,13 +130,76 @@ class JoinEdge:
 
 @dataclass(frozen=True, eq=False)
 class EquiJoinPredicate:
-    """An equality between two different sources (ON, WHERE or USING)."""
+    """An equality between two different sources (ON, WHERE or USING).
+
+    ``left_catalog`` / ``right_catalog`` carry each side's ultimate lineage
+    through CTE/derived chains (a CTE column resolves to the real columns
+    it reads), and ``*_scope_path`` locates the source's scope (an outer
+    scope when correlated). ``top_level`` is True only when the equality is
+    a direct conjunct of its clause's AND tree: OR-nested equalities do not
+    guarantee connectivity, so the cartesian rule ignores them.
+    """
 
     left_key: str
     left_column: str
     right_key: str
     right_column: str
-    origin: str  # "on" | "where" | "using"
+    origin: str  # "on" | "where" | "using" | other clause
+    left_catalog: tuple[CatalogColumn, ...] = ()
+    right_catalog: tuple[CatalogColumn, ...] = ()
+    left_scope_path: str = ""
+    right_scope_path: str = ""
+    top_level: bool = True
+
+
+@dataclass(frozen=True, eq=False)
+class PredicateFact:
+    """A simple filter predicate collected from a WHERE or JOIN ON clause.
+
+    Facts are the tenant / soft-delete rules' only input. Only shapes a rule
+    can verify are classified; anything else (BETWEEN, LIKE, CASE-wrapped,
+    predicates in HAVING/QUALIFY, comparisons inside functions) is simply
+    *absent*, which rules treat fail-closed (rewrite intent or reject),
+    never as a valid filter.
+
+    ``top_level`` marks a direct conjunct of the clause's AND tree (the only
+    position that filters rows); ``negated`` marks NOT wrappers, and
+    ``IS NOT NULL`` folds into ``negated`` too. ``rhs_kind`` classifies the
+    compared expression; ``rhs_value`` is the unquoted literal text (so
+    ``'t1'`` and ``t1`` both compare as ``t1``) when ``rhs_kind == "literal"``.
+    ``join_index`` points into ``ScopeNode.joins`` for ``join.on`` facts.
+    """
+
+    scope_path: str
+    clause: str  # "where" | "join.on"
+    op: str  # "eq" | "neq" | "gt" | "gte" | "lt" | "lte" | "in" | "is_null"
+    negated: bool
+    top_level: bool
+    source_key: str | None  # None = USING-merged column
+    resolved_scope_path: str  # outer scope when correlated
+    column: str
+    lineage: tuple[CatalogColumn, ...]
+    rhs_kind: str  # literal | null | param | column | func | subquery | list | other
+    rhs_value: str | None  # unquoted literal text when rhs_kind == "literal"
+    join_index: int | None
+    written: str  # SQL text of the whole predicate, for messages
+    node: exp.Expression
+
+
+@dataclass(frozen=True, eq=False)
+class FunctionUse:
+    """One function call, with its canonical lowercase name.
+
+    Typed sqlglot classes map to their SQL name (``date_trunc`` becomes
+    ``timestamp_trunc``); ``Anonymous`` calls keep the written name
+    (``pg_sleep``, ``nextval``, user-defined functions). The allowlist rule
+    matches on this name — default deny.
+    """
+
+    scope_path: str
+    clause: str
+    name: str
+    node: exp.Func
 
 
 @dataclass(frozen=True, eq=False)
@@ -156,6 +232,8 @@ class ScopeNode:
     equi_predicates: tuple[EquiJoinPredicate, ...]
     outputs: tuple[OutputColumn, ...]
     limit: LimitInfo | None
+    predicates: tuple[PredicateFact, ...] = ()
+    functions: tuple[FunctionUse, ...] = ()
     children: tuple["ScopeNode", ...] = field(default=())
 
 

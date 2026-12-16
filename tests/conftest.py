@@ -4,8 +4,20 @@ from pathlib import Path
 import pytest
 
 from semguard.catalog import SemanticCatalog, load_catalog, load_catalog_from_dict
+from semguard.contracts import ActorContext
+from semguard.parser import parse_query
+from semguard.rules import RuleReport, evaluate_rules
 
 EXAMPLE_CATALOG = Path(__file__).resolve().parents[1] / "examples" / "catalog.yaml"
+
+ACTOR_DEFAULTS = {"tenant_id": "t1", "role": "analyst"}
+
+
+def evaluate(catalog: SemanticCatalog, sql: str, **actor_kwargs) -> RuleReport:
+    """Parse ``sql`` then run the rule layer; default actor tenant is 't1'."""
+    kwargs = {**ACTOR_DEFAULTS, **actor_kwargs}
+    parsed = parse_query(sql, "postgres", catalog)
+    return evaluate_rules(parsed, ActorContext(**kwargs))
 
 
 @pytest.fixture
