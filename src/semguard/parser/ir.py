@@ -114,6 +114,46 @@ class StarUse:
 
 
 @dataclass(frozen=True, eq=False)
+class AmbiguityCandidate:
+    """One verified reading of an ambiguous reference.
+
+    ``key`` is unique among the candidates of its fact and stable (it encodes
+    the source alias or the output position), so the rule layer can build
+    machine-usable clarification option keys from it. ``catalog_columns``
+    is the candidate's ultimate lineage through CTE/derived chains (empty
+    for computed outputs that read no catalog column).
+    """
+
+    key: str
+    detail: str  # human provenance, e.g. "table 'orders' (source 'o')"
+    catalog_columns: tuple[CatalogColumn, ...]
+
+
+@dataclass(frozen=True, eq=False)
+class AmbiguousColumn:
+    """One reference the parser could not resolve to a single reading.
+
+    Increment 7 contract: instead of failing closed with a bare
+    AMBIGUOUS_COLUMN error, the parser records the fact and keeps analysing
+    with the UNION of every candidate's lineage (worst-case lineage: each
+    candidate is analysed as if read, so no rule is bypassed while the
+    reference is unresolved - a candidate that violates a rule folds into
+    a REJECT that outranks the CLARIFY). The query is headed for a CLARIFY
+    verdict: it never executes until every reference is qualified.
+
+    ``node`` is the reference's own AST node for the resolution sites that
+    have one; None for a lineage-level ambiguity (a CTE/derived source that
+    produces the same output twice), where the source node is out of reach.
+    """
+
+    scope_path: str
+    clause: str
+    written: str
+    candidates: tuple[AmbiguityCandidate, ...]
+    node: exp.Expression | None
+
+
+@dataclass(frozen=True, eq=False)
 class JoinEdge:
     """One explicit JOIN as written (comma, CROSS, INNER, LEFT...).
 
@@ -242,6 +282,7 @@ class ScopeNode:
     node: exp.Expression
     predicates: tuple[PredicateFact, ...] = ()
     functions: tuple[FunctionUse, ...] = ()
+    ambiguities: tuple[AmbiguousColumn, ...] = ()
     children: tuple["ScopeNode", ...] = field(default=())
 
 

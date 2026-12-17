@@ -11,8 +11,9 @@ Contract (fail-closed end to end):
     this very query could not be applied - running it unrewritten is the
     one thing the guard must never do);
   - verification failure (the guard's OWN rewritten output re-fails the
-    rules) -> REJECT ``INTERNAL_ERROR`` at CRITICAL risk: that is a guard
-    bug, and it must be the loudest verdict the engine can emit;
+    rules or GAINS an ambiguity) -> REJECT ``INTERNAL_ERROR`` at CRITICAL
+    risk: that is a guard bug, and it must be the loudest verdict the
+    engine can emit;
   - any unexpected exception -> REJECT ``INTERNAL_ERROR`` (same).
 - the verification loop is productionised here: any rewritten SQL is
   re-parsed and re-checked, and the second report must be empty. The
@@ -21,10 +22,20 @@ Contract (fail-closed end to end):
 - APPROVAL_REQUIRED is derived from TYPED facts (``actor.bypass_tenant``
   plus the tenant-scoped tables the query actually reads), never by
   pattern-matching rule notes;
+- CLARIFY (increment 7): the rule layer's first clarification finding
+  (deterministically sorted) becomes the verdict's single question. A
+  CLARIFY verdict carries no SQL, no changes and never runs the rewriter:
+  rewriting an ambiguous query would bake the wrong reading into SQL
+  (that is also why CLARIFY outranks REWRITE). One question per submission
+  (turn-based); the count of suppressed ambiguities rides in the trace
+  notes. APPROVAL still outranks CLARIFY (frozen fold order): when both
+  signal, the pending action discloses the unresolved ambiguity in its
+  reasons so the approver never signs off a question unawares;
 - risk aggregation is deterministic: REJECT keeps the violations' highest
   risk; parse failures are uniformly HIGH (unanalysable = unknown content);
-  REWRITE/APPROVAL take the highest risk of the applied intents; an active
-  bypass always flags the trace HIGH, even when policy lets it execute.
+  REWRITE/APPROVAL take the highest risk of the applied intents; a CLARIFY
+  takes the highest risk of the clarification findings; an active bypass
+  always flags the trace HIGH, even when policy lets it execute.
 """
 
 from __future__ import annotations
@@ -37,6 +48,8 @@ from semguard.catalog import SemanticCatalog
 from semguard.contracts import (
     ActorContext,
     AuditTrace,
+    Clarification,
+    ClarificationOption,
     GuardPolicy,
     PendingAction,
     ProposedQuery,
@@ -62,6 +75,7 @@ from semguard.rules.models import (
     AddTenantFilter,
     CapLimit,
     RewriteIntent,
+    RuleReport,
 )
 
 __all__ = ["evaluate"]
@@ -147,6 +161,15 @@ def _decide(
 
     report = evaluate_rules(parsed, actor)
     if report.violations:
+        notes = report.notes
+        if report.clarifications:
+            # Fail-closed masking (violations outrank questions): the trace
+            # still records that ambiguities were present and suppressed.
+            notes = (
+                *notes,
+                f"{report.clarifications[0].rule_id}: {len(report.clarifications)} "
+                "unresolved ambiguity(ies) were masked by a harder verdict",
+            )
         return _build(
             proposal=proposal,
             catalog=catalog,
@@ -154,7 +177,7 @@ def _decide(
             started=started,
             status=VerdictStatus.REJECT,
             violations=report.violations,
-            notes=report.notes,
+            notes=notes,
             rules_triggered={v.rule_id for v in report.violations},
             risk=max_risk(v.risk for v in report.violations),
         )
@@ -176,8 +199,45 @@ def _decide(
             + ", ".join(bypass_tables),
         )
 
+    # Clarification signal: the first finding, deterministically sorted by
+    # the rule layer. Folded BEFORE any rewriting on purpose - CLARIFY
+    # outranks REWRITE, and rewriting an ambiguous query would bake the
+    # wrong reading into SQL.
+    clarification, clarify_notes = _clarification_of(report)
+    if clarification is not None:
+        status = fold_decision(
+            DecisionSignals(
+                violations=(),
+                approval_reasons=approval_reasons,
+                clarification=clarification,
+                changes=(),
+            )
+        )
+        if status is VerdictStatus.CLARIFY:
+            return _build(
+                proposal=proposal,
+                catalog=catalog,
+                request_id=request_id,
+                started=started,
+                status=VerdictStatus.CLARIFY,
+                risk=max_risk(finding.risk for finding in report.clarifications),
+                clarification=clarification,
+                notes=(*report.notes, *clarify_notes),
+                rules_triggered=_rules_triggered((), (), (*report.notes, *clarify_notes))
+                | {finding.rule_id for finding in report.clarifications}
+                | {intent.rule_id for intent in report.intents},
+            )
+        # APPROVAL_REQUIRED outranks CLARIFY (frozen fold order): the human
+        # sign-off proceeds, but the approver sees the unresolved ambiguity
+        # disclosed in the pending action's reasons, never a silent one.
+        approval_reasons = (
+            *approval_reasons,
+            "unresolved ambiguity: " + report.clarifications[0].question,
+        )
+
     applied: tuple[AppliedChange, ...] = ()
     final_sql = proposal.sql
+    all_notes = (*report.notes, *clarify_notes)
     if report.intents:
         try:
             rewritten = rewrite(parsed, report.intents)
@@ -230,7 +290,6 @@ def _decide(
             changes=changes,
         )
     )
-
     intent_risks = [change.intent.risk for change in applied]
     if bypass_active:
         intent_risks.append(RiskLevel.HIGH)
@@ -248,8 +307,8 @@ def _decide(
                 risk_level=RiskLevel.HIGH,
             ),
             changes=changes,
-            notes=report.notes,
-            rules_triggered=_rules_triggered(report.violations, applied, report.notes),
+            notes=all_notes,
+            rules_triggered=_rules_triggered(report.violations, applied, all_notes),
             risk=RiskLevel.HIGH,
         )
     if status is VerdictStatus.REWRITE:
@@ -261,8 +320,8 @@ def _decide(
             status=VerdictStatus.REWRITE,
             sql=final_sql,
             changes=changes,
-            notes=report.notes,
-            rules_triggered=_rules_triggered(report.violations, applied, report.notes),
+            notes=all_notes,
+            rules_triggered=_rules_triggered(report.violations, applied, all_notes),
             risk=max_risk(intent_risks),
         )
     return _build(
@@ -272,8 +331,8 @@ def _decide(
         started=started,
         status=VerdictStatus.ALLOW,
         sql=final_sql,
-        notes=report.notes,
-        rules_triggered=_rules_triggered(report.violations, applied, report.notes),
+        notes=all_notes,
+        rules_triggered=_rules_triggered(report.violations, applied, all_notes),
         risk=max_risk(intent_risks),
     )
 
@@ -284,20 +343,57 @@ def _verify(
     """Re-run the guard's own gates on its rewritten output.
 
     Returns None when the output is clean (no violations, no intents left,
-    nothing more to rewrite), or the reasons why it is not - the caller
-    folds them into an INTERNAL_ERROR REJECT. One rewrite pass, no loop:
-    a query that would need a second pass is a bug, and it is blocked.
+    no new ambiguity, nothing more to rewrite), or the reasons why it is
+    not - the caller folds them into an INTERNAL_ERROR REJECT. One rewrite
+    pass, no loop: a query that would need a second pass is a bug, and it
+    is blocked. A rewritten query that GAINS an ambiguity is a guard bug
+    too: the rewriter only injects source-qualified conjuncts, so it must
+    never make a reference ambiguous.
     """
     try:
         reparsed = parse_query(sql, proposal.dialect, catalog)
     except ParseFailure as exc:
         return [f"the rewriter produced SQL the parser refuses: {exc.message}"]
     second = evaluate_rules(reparsed, actor)
-    if second.violations or second.intents:
+    if second.violations or second.intents or second.clarifications:
         reasons = [v.message for v in second.violations]
         reasons += [f"still needs a rewrite: {i.description}" for i in second.intents]
+        reasons += [
+            f"the rewrite introduced an ambiguity: {c.question}"
+            for c in second.clarifications
+        ]
         return reasons
     return None
+
+
+def _clarification_of(report: RuleReport) -> tuple[Clarification | None, tuple[str, ...]]:
+    """Project the rule layer's first finding onto the public contract.
+
+    One question per submission: the engine folds the first
+    (deterministically sorted) finding into the verdict's clarification,
+    and notes how many others wait, so the actor fixes them turn by turn.
+    """
+    if not report.clarifications:
+        return None, ()
+    first = report.clarifications[0]
+    notes: tuple[str, ...] = ()
+    if len(report.clarifications) > 1:
+        notes = (
+            f"{first.rule_id}: {len(report.clarifications) - 1} further ambiguous "
+            "construct(s) in this query; the question covers the first one",
+        )
+    return (
+        Clarification(
+            question=first.question,
+            options=tuple(
+                ClarificationOption(
+                    key=option.key, label=option.label, description=option.description
+                )
+                for option in first.options
+            ),
+        ),
+        notes,
+    )
 
 
 def _to_change(change: AppliedChange) -> RewriteChange:
@@ -358,6 +454,7 @@ def _build(
     changes: tuple[RewriteChange, ...] = (),
     sql: str | None = None,
     pending_action: PendingAction | None = None,
+    clarification: Clarification | None = None,
     notes: tuple[str, ...] = (),
     rules_triggered: set[str] | None = None,
 ) -> Verdict:
@@ -372,6 +469,7 @@ def _build(
         sql=sql,
         violations=violations,
         changes=changes,
+        clarification=clarification,
         pending_action=pending_action,
         trace=AuditTrace(
             request_id=request_id,

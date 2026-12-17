@@ -16,8 +16,10 @@ Rationale for the order:
 - only a signal-free query is returned as-is.
 
 V0.1 pipeline signals: violations, approval reasons (bypass_tenant) and
-changes. The clarification slot is exercised by unit tests so the
-precedence is already frozen when V0.2's ambiguity detectors arrive.
+changes. Since increment 7 the clarification slot is fed by the rule
+layer's ambiguity detectors (R-AMB-001, R-CART-001); the precedence above
+was frozen by unit tests one increment early, so the detectors dropped
+into a decision order that never changed under them.
 """
 
 from __future__ import annotations

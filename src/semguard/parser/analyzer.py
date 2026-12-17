@@ -54,6 +54,8 @@ from semguard.catalog.models import SemanticCatalog
 from semguard.contracts import MAX_SQL_LENGTH, Dialect, ViolationCode
 from semguard.parser.errors import ParseFailure
 from semguard.parser.ir import (
+    AmbiguityCandidate,
+    AmbiguousColumn,
     CatalogColumn,
     ColumnUse,
     EquiJoinPredicate,
@@ -161,6 +163,13 @@ def _limit_info(limit: exp.Limit | None) -> LimitInfo | None:
     return LimitInfo(literal=None, dynamic=True)
 
 
+def _source_detail(source: Source) -> str:
+    """Human provenance of a candidate source, for clarification labels."""
+    if source.kind == "catalog" and source.name is not None:
+        return f"table {source.name!r} (source {source.key!r})"
+    return f"{source.kind} {source.key!r}"
+
+
 class _CteContext:
     """Resolution context for scopes inside a CTE body."""
 
@@ -191,6 +200,7 @@ class _MScope:
         self.eq_candidates: list[tuple[exp.EQ, str]] = []
         self.predicates: list[PredicateFact] = []
         self.functions: list[FunctionUse] = []
+        self.ambiguities: list[AmbiguousColumn] = []
         self.fact_by_node: dict[int, PredicateFact] = {}
         # CTE container state (kind == "cte")
         self.cte_name: str | None = None
@@ -861,6 +871,7 @@ class _Analyzer:
                             provider,
                             output.name or "",
                             m,
+                            "select",
                         )
                     emitted = OutputColumn(
                         output.name,
@@ -1000,7 +1011,7 @@ class _Analyzer:
                 )
             lineage: tuple[CatalogColumn, ...] = ()
             for src in [*partners, right]:
-                lineage = lineage + self._lineage_through(m, src, key, m)
+                lineage = lineage + self._lineage_through(m, src, key, m, "join.using")
             m.columns.append(
                 ColumnUse(
                     scope_path=m.path,
@@ -1021,8 +1032,8 @@ class _Analyzer:
                         right_key=right_key,
                         right_column=key,
                         origin="using",
-                        left_catalog=self._lineage_through(m, partner, key, m),
-                        right_catalog=self._lineage_through(m, right, key, m),
+                        left_catalog=self._lineage_through(m, partner, key, m, "join.using"),
+                        right_catalog=self._lineage_through(m, right, key, m, "join.using"),
                         left_scope_path=m.path,
                         right_scope_path=m.path,
                         top_level=True,
@@ -1141,7 +1152,7 @@ class _Analyzer:
                 written=column.sql(dialect=self.dialect),
                 source_key=source.key,
                 resolved_scope_path=owner.path,
-                catalog_columns=self._lineage_through(m, source, key, owner),
+                catalog_columns=self._lineage_through(m, source, key, owner, clause),
                 correlated=owner is not m,
                 node=column,
             )
@@ -1150,7 +1161,7 @@ class _Analyzer:
         if using is not None:
             lineage: tuple[CatalogColumn, ...] = ()
             for side in using:
-                lineage = lineage + self._lineage_through(m, side, key, m)
+                lineage = lineage + self._lineage_through(m, side, key, m, clause)
             return ColumnUse(
                 scope_path=m.path,
                 clause=clause,
@@ -1166,34 +1177,16 @@ class _Analyzer:
             use = self._via_outputs(m, column, clause)
             if use is not None:
                 return use
-        source = self._find_unqualified(m, key)
-        if source is not None:
-            return ColumnUse(
-                scope_path=m.path,
-                clause=clause,
-                written=column.sql(dialect=self.dialect),
-                source_key=source.key,
-                resolved_scope_path=m.path,
-                catalog_columns=self._lineage_through(m, source, key, m),
-                correlated=False,
-                node=column,
-            )
+        use = self._scope_source_use(m, column, key, clause)
+        if use is not None:
+            return use
         if clause in _CLAUSE_FALLBACK_TO_OUTPUTS and not outputs_first:
             use = self._via_outputs(m, column, clause)
             if use is not None:
                 return use
-        owner, source = self._climb_unqualified(m, key)
-        if source is not None:
-            return ColumnUse(
-                scope_path=m.path,
-                clause=clause,
-                written=column.sql(dialect=self.dialect),
-                source_key=source.key,
-                resolved_scope_path=owner.path,
-                catalog_columns=self._lineage_through(m, source, key, owner),
-                correlated=True,
-                node=column,
-            )
+        use = self._climbed_use(m, column, key, clause)
+        if use is not None:
+            return use
         raise self._fail(
             ViolationCode.UNKNOWN_COLUMN,
             f"column {key!r} is not provided by any source or select alias in scope {m.path!r}",
@@ -1203,13 +1196,31 @@ class _Analyzer:
 
     def _via_outputs(self, m: _MScope, column: exp.Column, clause: str) -> ColumnUse | None:
         key = _norm(column.this)
-        matches = [o for o in m.outputs if o.name == key]
+        matches = [(i, o) for i, o in enumerate(m.outputs) if o.name == key]
         if len(matches) > 1:
-            raise self._fail(
-                ViolationCode.AMBIGUOUS_COLUMN,
-                f"column {key!r} matches {len(matches)} select aliases in scope {m.path!r}",
-                "use a unique alias or the qualified source column",
-                m.path,
+            # Ambiguous select alias: every duplicate is a real output of
+            # this scope, so the candidates are its positions and lineages.
+            candidates = tuple(
+                AmbiguityCandidate(
+                    key=f"select_item_{i + 1}",
+                    detail=f"select item {i + 1}",
+                    catalog_columns=output.catalog_columns,
+                )
+                for i, output in matches
+            )
+            self._record_ambiguity(m, key, clause, candidates, column)
+            union: tuple[CatalogColumn, ...] = ()
+            for _i, output in matches:
+                union = union + output.catalog_columns
+            return ColumnUse(
+                scope_path=m.path,
+                clause=clause,
+                written=column.sql(dialect=self.dialect),
+                source_key=None,
+                resolved_scope_path=m.path,
+                catalog_columns=tuple(dict.fromkeys(union)),
+                correlated=False,
+                node=column,
             )
         if not matches:
             return None
@@ -1219,22 +1230,125 @@ class _Analyzer:
             written=column.sql(dialect=self.dialect),
             source_key=None,
             resolved_scope_path=m.path,
-            catalog_columns=matches[0].catalog_columns,
+            catalog_columns=matches[0][1].catalog_columns,
             correlated=False,
             node=column,
         )
 
-    def _find_unqualified(self, m: _MScope, key: str) -> Source | None:
+    def _scope_source_use(
+        self, m: _MScope, column: exp.Column, key: str, clause: str
+    ) -> ColumnUse | None:
+        """Resolve ``key`` against THIS scope's sources (None = not provided).
+
+        More than one source provides it: the reference is ambiguous. The
+        fact is recorded and analysis continues with the worst-case lineage
+        (see ``AmbiguousColumn``) - the query is headed for a CLARIFY, and
+        every rule meanwhile checks every candidate as if read.
+        """
         candidates = [src for src in m.sources if self._provides(m, src, key)]
         if len(candidates) > 1:
-            keys = ", ".join(sorted(src.key for src in candidates))
-            raise self._fail(
-                ViolationCode.AMBIGUOUS_COLUMN,
-                f"column {key!r} matches several sources ({keys}) in scope {m.path!r}",
-                "qualify the column with a source alias",
-                m.path,
+            return self._ambiguous_sources_use(m, column, key, clause, candidates, m)
+        if len(candidates) == 1:
+            source = candidates[0]
+            return ColumnUse(
+                scope_path=m.path,
+                clause=clause,
+                written=column.sql(dialect=self.dialect),
+                source_key=source.key,
+                resolved_scope_path=m.path,
+                catalog_columns=self._lineage_through(m, source, key, m, clause),
+                correlated=False,
+                node=column,
             )
-        return candidates[0] if candidates else None
+        return None
+
+    def _climbed_use(
+        self, m: _MScope, column: exp.Column, key: str, clause: str
+    ) -> ColumnUse | None:
+        """Correlated resolution through transparent ancestor scopes.
+
+        Same ambiguity policy as ``_scope_source_use``: several outer
+        sources providing ``key`` is a recorded fact, not a crash.
+        """
+        for owner in self._climb_chain(m):
+            candidates = [src for src in owner.sources if self._provides(owner, src, key)]
+            if len(candidates) > 1:
+                return self._ambiguous_sources_use(m, column, key, clause, candidates, owner)
+            if candidates:
+                source = candidates[0]
+                return ColumnUse(
+                    scope_path=m.path,
+                    clause=clause,
+                    written=column.sql(dialect=self.dialect),
+                    source_key=source.key,
+                    resolved_scope_path=owner.path,
+                    catalog_columns=self._lineage_through(m, source, key, owner, clause),
+                    correlated=True,
+                    node=column,
+                )
+        return None
+
+    def _ambiguous_sources_use(
+        self,
+        m: _MScope,
+        column: exp.Column,
+        key: str,
+        clause: str,
+        candidates: list[Source],
+        owner: _MScope,
+    ) -> ColumnUse:
+        """Record the ambiguity fact; resolve with the union of all lineages."""
+        lineages = [self._lineage_through(m, src, key, owner, clause) for src in candidates]
+        candidates_facts = tuple(
+            AmbiguityCandidate(
+                key=f"{src.key}.{key}",
+                detail=_source_detail(src),
+                catalog_columns=lineage,
+            )
+            for src, lineage in zip(candidates, lineages, strict=True)
+        )
+        self._record_ambiguity(m, key, clause, candidates_facts, column)
+        union: tuple[CatalogColumn, ...] = ()
+        for lineage in lineages:
+            union = union + lineage
+        return ColumnUse(
+            scope_path=m.path,
+            clause=clause,
+            written=column.sql(dialect=self.dialect),
+            source_key=None,
+            resolved_scope_path=owner.path,
+            catalog_columns=tuple(dict.fromkeys(union)),
+            correlated=owner is not m,
+            node=column,
+        )
+
+    def _record_ambiguity(
+        self,
+        m: _MScope,
+        written: str,
+        clause: str,
+        candidates: tuple[AmbiguityCandidate, ...],
+        node: exp.Expression | None,
+    ) -> None:
+        """Append one ambiguity fact (deduplicated: the same reference
+        appearing twice in one clause of one scope is one ambiguity)."""
+        signature = (clause, written, tuple(c.key for c in candidates))
+        for existing in m.ambiguities:
+            if (
+                existing.clause,
+                existing.written,
+                tuple(c.key for c in existing.candidates),
+            ) == signature:
+                return
+        m.ambiguities.append(
+            AmbiguousColumn(
+                scope_path=m.path,
+                clause=clause,
+                written=written,
+                candidates=candidates,
+                node=node,
+            )
+        )
 
     def _find_qualified(self, m: _MScope, key: str) -> tuple[_MScope, Source | None]:
         source = m.source(key)
@@ -1244,21 +1358,6 @@ class _Analyzer:
             source = owner.source(key)
             if source is not None:
                 return owner, source
-        return m, None
-
-    def _climb_unqualified(self, m: _MScope, key: str) -> tuple[_MScope, Source | None]:
-        for owner in self._climb_chain(m):
-            candidates = [src for src in owner.sources if self._provides(owner, src, key)]
-            if len(candidates) > 1:
-                keys = ", ".join(sorted(src.key for src in candidates))
-                raise self._fail(
-                    ViolationCode.AMBIGUOUS_COLUMN,
-                    f"column {key!r} matches several outer sources ({keys})",
-                    "qualify the column with a source alias",
-                    m.path,
-                )
-            if candidates:
-                return owner, candidates[0]
         return m, None
 
     def _climb_chain(self, m: _MScope) -> list[_MScope]:
@@ -1289,8 +1388,15 @@ class _Analyzer:
         return any(o.name == key for o in self._source_output_view(m, source))
 
     def _lineage_through(
-        self, m: _MScope, source: Source, key: str, owner: _MScope
+        self, m: _MScope, source: Source, key: str, owner: _MScope, clause: str
     ) -> tuple[CatalogColumn, ...]:
+        """Ultimate catalog lineage of ``source.key``, resolved in scope ``m``.
+
+        ``clause`` locates the reference for ambiguity facts: a CTE/derived
+        source that produces ``key`` twice (duplicate output names) is an
+        ambiguity recorded here, resolved with the union lineage of every
+        duplicate (worst case), not a crash.
+        """
         if source.kind == "catalog":
             table = source.catalog_table
             assert table is not None
@@ -1306,14 +1412,21 @@ class _Analyzer:
             view = self._recursive_view(self._node_for(source))
         else:
             view = self._source_output_view(m, source)
-        matches = [o for o in view if o.name == key]
+        matches = [(i, o) for i, o in enumerate(view) if o.name == key]
         if len(matches) > 1:
-            raise self._fail(
-                ViolationCode.AMBIGUOUS_COLUMN,
-                f"column {key!r} is produced twice by {source.key!r}",
-                "use distinct output aliases",
-                m.path,
+            candidates = tuple(
+                AmbiguityCandidate(
+                    key=f"{source.key}.item_{i + 1}",
+                    detail=f"{source.kind} {source.key!r} item {i + 1}",
+                    catalog_columns=output.catalog_columns,
+                )
+                for i, output in matches
             )
+            self._record_ambiguity(m, key, clause, candidates, None)
+            union: tuple[CatalogColumn, ...] = ()
+            for _i, output in matches:
+                union = union + output.catalog_columns
+            return tuple(dict.fromkeys(union))
         if not matches:
             raise self._fail(
                 ViolationCode.UNKNOWN_COLUMN,
@@ -1321,7 +1434,7 @@ class _Analyzer:
                 "check the SELECT list of the CTE or subquery it refers to",
                 m.path,
             )
-        return matches[0].catalog_columns
+        return matches[0][1].catalog_columns
 
     def _is_recursive_self_reference(self, m: _MScope, source: Source) -> bool:
         if source.kind != "cte" or source.scope_path is None:
@@ -1660,6 +1773,7 @@ class _Analyzer:
             node=scope_node,
             predicates=tuple(m.predicates),
             functions=tuple(m.functions),
+            ambiguities=tuple(m.ambiguities),
             children=tuple(self._freeze(c) for c in m.children),
         )
 

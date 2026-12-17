@@ -13,15 +13,18 @@ Verdicts: `ALLOW`, `REWRITE`, `CLARIFY`, `APPROVAL_REQUIRED`, `REJECT` (fail-clo
 | 4 | Rules (tenant, soft-delete, PII/sensitivity, joins, functions, limits) | done |
 | 5 | AST rewriter (tenant, soft-delete, LIMIT; idempotent) | done |
 | 6 | Decision engine (REJECT > APPROVAL_REQUIRED > CLARIFY > REWRITE > ALLOW) + audit trace + `pending_action` | done |
-| 7 | Red-Team suite + latency benchmark | next |
+| 7 | Ambiguity rules (CLARIFY): `R-AMB-001` column readings, `R-CART-001` cartesian-with-declared-join, worst-case lineage | done |
+| 8 | Approval flow: resume/expire an approved `pending_action`, approver identity in the trace | next |
 
 Foundation verified (Python 3.12, pydantic 2.12, PyYAML 6.0.3, sqlglot 30,
-pytest 9): 474 tests green, `ruff check .` clean, `mypy src` (strict) clean.
+pytest 9): 506 tests green, `ruff check .` clean, `mypy src` (strict) clean.
 Rule red-team: 13/13 independent probes blocked or rewritable, 0 fail-open;
 parser red-team regression: 26/26 still fail-closed; rewriter red-team:
 36/36 independent probes converge (loop clean, idempotent, injection-safe
 round-trips), 0 fail-open; engine red-team: 37/37 independent probes blocked,
-rewritten-verified or approval-gated, 0 fail-open.
+rewritten-verified or approval-gated, 0 fail-open; ambiguity red-team
+(increment 7): 20/20 probes clarified-or-harder, never executable while
+ambiguous, fold order intact on every signal combination, 0 fail-open.
 
 ## Dev setup
 
@@ -272,3 +275,55 @@ pytest
   verdict carries `trace.request_id` (caller-supplied or generated) for correlation;
   `fold_decision` consumes contract types, so a future CLARIFY source must emit a
   `Clarification` through the same signal slot.
+## Decisions log (V0.1, increment 7 — ambiguity rules, CLARIFY)
+
+- **Ambiguous references are facts, then questions - never silent guesses**: the four
+  resolution sites that used to raise `AMBIGUOUS_COLUMN` (several scope sources, several
+  outer sources during a correlated climb, duplicate select aliases, a CTE/derived
+  source producing the same output twice) now record a typed `AmbiguousColumn` fact in
+  the scope and keep analysing. A database engine would refuse the query outright; the
+  guard refuses it too (CLARIFY is never executable) but hands back catalog-verified
+  options. `ViolationCode.AMBIGUOUS_COLUMN` stays in the contract (reserved, produced by
+  no component since increment 7).
+- **Worst-case lineage while unresolved**: an ambiguous reference is analysed with the
+  UNION of every candidate's lineage - every candidate is checked as if read. If any
+  candidate violates a rule (a PII column the actor may not read, an undeclared blend),
+  the REJECT outranks the question: the guard refuses what it cannot resolve. The trace
+  notes that ambiguities were masked by the harder verdict.
+- **Ambiguous equality predicates prove nothing**: an equi-join whose side is unresolved
+  is excluded from the connectivity graph and the declaration check (it was already
+  skipped for `source_key is None`); the qualified reading goes through the full checks
+  on the next submission. An ambiguity can never smuggle an undeclared join or forgive a
+  missing tenant filter - `test_ambiguity_cannot_smuggle_an_undeclared_join` freezes the
+  whole 2-turn attack.
+- **`R-AMB-001` (column readings)**: one finding per fact; options are the candidate
+  readings (source key + ultimate catalog columns, or select-item positions for alias
+  ambiguities), keys stable for a future "answer" API. `R-CART-001` (cartesian): when
+  the first disconnected source is a catalog table with at least one DECLARED join to
+  another catalog table of the same scope, the guard asks which join was meant (options
+  = declared joins + an explicit "none of these" escape, because writing an undeclared
+  join is a real, rejected alternative); any other case (CTE source, self-pair, nothing
+  declared) keeps the fail-closed REJECT - a question without verified options only
+  offers guesses.
+- **Fold order untouched, disclosures everywhere**: REJECT > APPROVAL_REQUIRED > CLARIFY >
+  REWRITE > ALLOW as frozen in increment 6. CLARIFY outranks REWRITE on purpose - rewriting
+  an ambiguous query would bake the wrong reading into SQL - so a clarified query is
+  never rewritten (`changes == ()`, SQL is None). APPROVAL outranks CLARIFY (frozen): when
+  both signal, the pending action's reasons disclose the unresolved ambiguity so the
+  approver never signs off a question unawares.
+- **One question per submission** (turn-based): findings are deterministically sorted
+  (`rule_id`, then question text: column readings before join questions - a query whose
+  references are unresolved cannot be discussed at the join level yet); the engine folds
+  the first and notes the count of the rest. Fix one, resubmit, converge.
+- **The rewriter can never introduce an ambiguity**: it injects source-qualified conjuncts
+  only; the engine's verification pass treats a GAINED clarification as a CRITICAL
+  `INTERNAL_ERROR` (defense in depth, simulated by a rigged-verification test).
+- **Deduplicated facts, deterministic questions**: the same reference repeated in one
+  clause of one scope is one fact; questions and options are pure functions of the sorted
+  facts, so identical submissions produce identical clarifications.
+- **Out of scope, on purpose**: table synonyms - in a VALIDATED catalog a duplicate
+  synonym is a load error (fail-closed at load time), so multi-target synonym ambiguity
+  cannot exist by construction, and a single-target synonym is a deterministic mapping
+  (a candidate REWRITE for a later increment, never a question); "aggregate without
+  explicit scope" - no AST-detectable business ambiguity exists there, and the guard
+  does not invent policy.

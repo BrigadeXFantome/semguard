@@ -1,9 +1,14 @@
 """Increment 3 red-team tests: every bypass attempt is blocked (fail-closed).
 
-The parser must reject: unknown/qualified/quoted-case tables, ambiguous
-columns, duplicate sources/CTEs, non-SELECT statements, DML smuggled as
-SELECT, self-referencing or forward-referencing CTEs, and every unsupported
-construct - with a distinct, actionable ViolationCode.
+The parser must reject: unknown/qualified/quoted-case tables, duplicate
+sources/CTEs, non-SELECT statements, DML smuggled as SELECT, self-
+referencing or forward-referencing CTEs, and every unsupported construct
+- with a distinct, actionable ViolationCode.
+
+Since increment 7, ambiguous column references are no longer parse
+failures: the parser records typed ambiguity facts and the query is
+clarified (never executed). Those regressions live in
+``test_rules_ambiguity.py`` and ``test_engine_clarify.py``.
 """
 
 import pytest
@@ -78,32 +83,10 @@ def test_unknown_alias(catalog):
     rejects("SELECT x.id FROM orders o", ViolationCode.UNKNOWN_COLUMN, catalog)
 
 
-def test_ambiguous_column_across_sources(catalog):
-    rejects(
-        "SELECT id FROM orders o JOIN users u ON o.user_id = u.id",
-        ViolationCode.AMBIGUOUS_COLUMN,
-        catalog,
-        fragment="several sources",
-    )
-
-
-def test_ambiguous_column_across_outer_sources(catalog):
-    # `tenant_id` exists on orders AND users (outer scope) but not on
-    # countries (subquery source): the correlated lookup is ambiguous.
-    rejects(
-        "SELECT o.id FROM orders o JOIN users u ON o.user_id = u.id "
-        "WHERE EXISTS (SELECT 1 FROM countries WHERE name = tenant_id)",
-        ViolationCode.AMBIGUOUS_COLUMN,
-        catalog,
-    )
-
-
-def test_ambiguous_output_alias_in_order_by(catalog):
-    rejects(
-        "SELECT o.id AS x, u.id AS x FROM orders o JOIN users u ON o.user_id = u.id ORDER BY x",
-        ViolationCode.AMBIGUOUS_COLUMN,
-        catalog,
-    )
+# Ambiguous column references moved to facts + CLARIFY in increment 7:
+# tests/test_rules_ambiguity.py (rule layer) and
+# tests/test_engine_clarify.py (engine verdicts). The parser no longer
+# raises AMBIGUOUS_COLUMN - it records AmbiguousColumn facts instead.
 
 
 def test_column_not_produced_by_cte(catalog):

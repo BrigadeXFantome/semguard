@@ -1,9 +1,11 @@
 """Rule outputs: findings for the engine, never verdicts.
 
-A rule emits either a ``RuleViolation`` (the engine will fold it into a
-REJECT) or a ``RewriteIntent`` (a deterministic, safely-located fix the
-rewriter may apply, turning the verdict into REWRITE). Intents authorize
-nothing by themselves: the engine decides, the rewriter executes.
+A rule emits a ``RuleViolation`` (the engine will fold it into a
+REJECT), a ``RewriteIntent`` (a deterministic, safely-located fix the
+rewriter may apply, turning the verdict into REWRITE) or a
+``ClarifyFinding`` (a catalog-verified question the engine folds into a
+CLARIFY verdict). Intents and findings authorize nothing by themselves:
+the engine decides, the rewriter executes.
 """
 
 from dataclasses import dataclass, field
@@ -45,6 +47,35 @@ class CapLimit(RewriteIntent):
     value: int
 
 
+@dataclass(frozen=True)
+class ClarifyOption:
+    """One verified answer to a clarification question.
+
+    ``key`` is unique within its finding and stable across submissions, so
+    a future "answer" API (increment 8) can reference options by key.
+    """
+
+    key: str
+    label: str
+    description: str
+
+
+@dataclass(frozen=True)
+class ClarifyFinding:
+    """A question the actor must answer before the query can proceed.
+
+    Every option is catalog-verified by the emitting rule: it names a real
+    source, a real output position or a really declared join. The engine
+    folds findings into the single CLARIFY verdict; violations and
+    approval reasons still outrank it (fail-closed first).
+    """
+
+    rule_id: str
+    question: str
+    options: tuple[ClarifyOption, ...]  # >= 2, unique keys (contract-validated)
+    risk: RiskLevel
+
+
 @dataclass
 class Outcome:
     """Mutable accumulator a rule module fills; merged into a RuleReport."""
@@ -52,6 +83,7 @@ class Outcome:
     violations: list[RuleViolation] = field(default_factory=list)
     intents: list[RewriteIntent] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    clarifications: list[ClarifyFinding] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -61,6 +93,7 @@ class RuleReport:
     violations: tuple[RuleViolation, ...]
     intents: tuple[RewriteIntent, ...]
     notes: tuple[str, ...]
+    clarifications: tuple[ClarifyFinding, ...] = ()
 
     @property
     def rejected(self) -> bool:

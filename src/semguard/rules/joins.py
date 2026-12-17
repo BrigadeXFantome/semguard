@@ -1,6 +1,6 @@
 """R-JOIN-001 / R-CART-001: joins are declared, and sources stay connected.
 
-Two independent checks:
+Three independent checks:
 
 1. **Declared joins** (FORBIDDEN_JOIN, HIGH): every equality between two
    columns of two different catalog tables must be declared in the catalog
@@ -14,19 +14,41 @@ Two independent checks:
    more sources, the sources must form one connected graph through
    top-level equality predicates (ON, WHERE or USING). Comma joins without
    predicates, CROSS JOINs, theta joins (``>``, ``<``...) and OR-nested
-   equalities leave sources disconnected -> rejected as row explosions.
+   equalities leave sources disconnected.
+
+3. **Disconnected-but-declared** (CLARIFY, MEDIUM, increment 7): when the
+   first disconnected source is a catalog table the catalog KNOWS how to
+   connect (at least one declared join to another catalog table of the
+   same scope), the guard asks which join was meant instead of rejecting:
+   the options are real catalog answers, and the query stays suspended
+   (CLARIFY is never executable). Any other disconnected case - CTE or
+   derived source, self-join, nothing declared - keeps the fail-closed
+   REJECT: a question without verified options would only offer guesses.
+
    Correlated outer sources do not count: they are checked in their own
    scope.
 """
 
+from semguard.catalog.models import SemanticCatalog
 from semguard.contracts import ActorContext, RiskLevel, ViolationCode
-from semguard.parser import CatalogColumn, ParsedQuery
-from semguard.rules.models import Outcome, violation
+from semguard.parser import CatalogColumn, ParsedQuery, ScopeNode
+from semguard.rules.models import ClarifyFinding, ClarifyOption, Outcome, violation
 
 RULE_ID_JOIN = "R-JOIN-001"
 RULE_ID_CART = "R-CART-001"
 
 _JOIN_ORIGINS = frozenset({"on", "where", "using"})
+
+# Always the last option of a join clarification: an honest escape hatch,
+# because writing an UNDECLARED join is a real (rejected) alternative.
+_ESCAPE_OPTION = ClarifyOption(
+    key="none",
+    label="none of these joins",
+    description=(
+        "an undeclared join would be rejected (FORBIDDEN_JOIN); ask the catalog "
+        "owner to declare it, or rewrite the query without the extra source"
+    ),
+)
 
 
 def check(parsed: ParsedQuery, actor: ActorContext) -> Outcome:
@@ -108,15 +130,92 @@ def _check_connectivity(parsed: ParsedQuery, out: Outcome) -> None:
                     queue.append(neighbour)
         disconnected = [key for key in keys if key not in reached]
         if disconnected:
-            out.violations.append(
-                violation(
-                    ViolationCode.CARTESIAN_JOIN,
-                    RULE_ID_CART,
-                    f"scope {scope.path!r}: source(s) {', '.join(sorted(disconnected))} are "
-                    "not connected to the rest by any top-level equality predicate "
-                    "(comma/CROSS join, theta join or OR-nested equality)",
-                    "join every source on a declared key pair, or split the query",
-                    location=scope.path,
-                    risk=RiskLevel.MEDIUM,
+            finding = _cartesian_finding(scope, disconnected, parsed.catalog)
+            if finding is not None:
+                out.clarifications.append(finding)
+            else:
+                out.violations.append(
+                    violation(
+                        ViolationCode.CARTESIAN_JOIN,
+                        RULE_ID_CART,
+                        f"scope {scope.path!r}: source(s) {', '.join(sorted(disconnected))} are "
+                        "not connected to the rest by any top-level equality predicate "
+                        "(comma/CROSS join, theta join or OR-nested equality)",
+                        "join every source on a declared key pair, or split the query",
+                        location=scope.path,
+                        risk=RiskLevel.MEDIUM,
+                    )
+                )
+
+
+def _cartesian_finding(
+    scope: ScopeNode, disconnected: list[str], catalog: SemanticCatalog
+) -> ClarifyFinding | None:
+    """Can the catalog itself answer 'how should this source connect?'
+
+    Only when the first disconnected source is a catalog table with at
+    least one DECLARED join to another catalog table of the same scope:
+    the options are then real catalog answers, and the query is suspended
+    (CLARIFY) until the actor qualifies the join. Anything else - CTE or
+    derived source, self-join, no declared join - returns None and the
+    caller keeps the fail-closed REJECT.
+    """
+    target = next((s for s in scope.sources if s.key == disconnected[0]), None)
+    if (
+        target is None
+        or target.kind != "catalog"
+        or target.catalog_table is None
+        or target.name is None
+    ):
+        return None
+
+    options: list[ClarifyOption] = []
+    seen: set[str] = set()
+    for other in scope.sources:
+        if other.key == target.key or other.kind != "catalog" or other.name is None:
+            continue
+        for join in catalog.joins:
+            if {join.left.table, join.right.table} != {target.name, other.name}:
+                continue
+            key = "=".join(
+                sorted(
+                    (
+                        f"{join.left.table}.{join.left.column}",
+                        f"{join.right.table}.{join.right.column}",
+                    )
                 )
             )
+            option_key = f"join:{key}"
+            if option_key in seen:
+                continue
+            seen.add(option_key)
+            options.append(
+                ClarifyOption(
+                    key=option_key,
+                    label=f"join {join.left} = {join.right}",
+                    description=(
+                        f"connects source {target.key!r} (table {target.name!r}) to "
+                        f"source {other.key!r} (table {other.name!r}); resubmit with "
+                        "this predicate in the ON clause or the WHERE"
+                    ),
+                )
+            )
+    if not options:
+        return None
+
+    also = ""
+    rest = sorted(disconnected[1:])
+    if rest:
+        also = f", also disconnected: {', '.join(rest)}"
+    question = (
+        f"scope {scope.path!r}: source {target.key!r} (table {target.name!r}) is not "
+        "connected to the rest of the query by any top-level equality predicate; "
+        f"which declared join did you mean?{also} (the query is suspended until the "
+        "sources are connected)"
+    )
+    return ClarifyFinding(
+        rule_id=RULE_ID_CART,
+        question=question,
+        options=tuple([*options, _ESCAPE_OPTION]),
+        risk=RiskLevel.MEDIUM,
+    )

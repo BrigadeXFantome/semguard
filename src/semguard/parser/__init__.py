@@ -7,6 +7,8 @@ any query the parser cannot fully resolve raises :class:`ParseFailure`.
 from semguard.parser.analyzer import parse_query
 from semguard.parser.errors import ParseFailure
 from semguard.parser.ir import (
+    AmbiguityCandidate,
+    AmbiguousColumn,
     CatalogColumn,
     ColumnUse,
     EquiJoinPredicate,
@@ -23,6 +25,8 @@ from semguard.parser.ir import (
 )
 
 __all__ = [
+    "AmbiguityCandidate",
+    "AmbiguousColumn",
     "CatalogColumn",
     "ColumnUse",
     "EquiJoinPredicate",

@@ -77,6 +77,7 @@ def rewrite_and_verify(
     p1 = parse_query(sql, dialect, catalog)
     r1 = evaluate_rules(p1, actor)
     assert r1.violations == (), [f"{v.code}: {v.message}" for v in r1.violations]
+    assert r1.clarifications == (), "ambiguous queries are clarified, never rewritten"
     if not expect_rewritten:
         assert r1.intents == (), "expected nothing to rewrite"
     w1 = rewrite(p1, r1.intents)
@@ -89,6 +90,7 @@ def rewrite_and_verify(
         f"rewritten query violates rules: {v.message}" for v in r2.violations
     ]
     assert r2.intents == (), f"rewritten query still needs rewrites: {r2.intents}"
+    assert r2.clarifications == (), "the rewrite introduced an ambiguity"
 
     w2 = rewrite(p2, r2.intents)
     assert w2.sql == w1.sql, "rewriting the rewritten SQL must be a no-op"
