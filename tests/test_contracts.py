@@ -6,6 +6,8 @@ from semguard import (
     AuditTrace,
     Clarification,
     ClarificationOption,
+    GuardPolicy,
+    PendingAction,
     ProposedQuery,
     RewriteChange,
     RewriteKind,
@@ -56,6 +58,15 @@ def change(**overrides) -> RewriteChange:
         "after": "LIMIT 100",
     }
     return RewriteChange(**{**base, **overrides})
+
+
+def pending(**overrides) -> PendingAction:
+    base = {
+        "sql": "SELECT id FROM orders LIMIT 100",
+        "reasons": ("bypass_tenant is active",),
+        "risk_level": RiskLevel.HIGH,
+    }
+    return PendingAction(**{**base, **overrides})
 
 
 def clarification() -> Clarification:
@@ -197,6 +208,23 @@ def test_clarify_is_valid_and_never_executable():
     assert v.executable is False
 
 
+def test_approval_required_is_valid_and_never_executable():
+    v = Verdict(status=VerdictStatus.APPROVAL_REQUIRED, pending_action=pending(), trace=trace())
+    assert v.executable is False
+    assert v.sql is None
+
+
+def test_approval_required_may_document_its_guard_changes():
+    # the approver reviews the pending SQL plus the rewrites already applied
+    v = Verdict(
+        status=VerdictStatus.APPROVAL_REQUIRED,
+        pending_action=pending(),
+        changes=(change(),),
+        trace=trace(final_sql=pending().sql),
+    )
+    assert v.pending_action.sql == v.trace.final_sql
+
+
 @pytest.mark.parametrize(
     "kwargs",
     [
@@ -204,16 +232,42 @@ def test_clarify_is_valid_and_never_executable():
         {"status": VerdictStatus.ALLOW},  # no sql
         {"status": VerdictStatus.ALLOW, "sql": "SELECT 1", "violations": (violation(),)},
         {"status": VerdictStatus.ALLOW, "sql": "SELECT 1", "changes": (change(),)},
+        {"status": VerdictStatus.ALLOW, "sql": "SELECT 1", "pending_action": pending()},
         # REWRITE
         {"status": VerdictStatus.REWRITE, "sql": "SELECT 1"},  # no change recorded
         {"status": VerdictStatus.REWRITE, "changes": (change(),)},  # no sql
+        {
+            "status": VerdictStatus.REWRITE,
+            "sql": "SELECT 1",
+            "changes": (change(),),
+            "pending_action": pending(),
+        },
         # REJECT
         {"status": VerdictStatus.REJECT},  # no violation
         {"status": VerdictStatus.REJECT, "violations": (violation(),), "sql": "SELECT 1"},
-        # CLARIFY / APPROVAL_REQUIRED must never carry executable sql
+        {"status": VerdictStatus.REJECT, "violations": (violation(),), "pending_action": pending()},
+        # CLARIFY: never executable, never carrying violations or a pending action
         {"status": VerdictStatus.CLARIFY},  # no clarification
         {"status": VerdictStatus.CLARIFY, "clarification": clarification(), "sql": "SELECT 1"},
+        {
+            "status": VerdictStatus.CLARIFY,
+            "clarification": clarification(),
+            "violations": (violation(),),
+        },
+        # APPROVAL_REQUIRED: pending SQL is NOT verdict.sql, and a human
+        # only ever approves a query with no outstanding violation
+        {"status": VerdictStatus.APPROVAL_REQUIRED},
         {"status": VerdictStatus.APPROVAL_REQUIRED, "sql": "DELETE FROM orders"},
+        {
+            "status": VerdictStatus.APPROVAL_REQUIRED,
+            "pending_action": pending(),
+            "violations": (violation(),),
+        },
+        {
+            "status": VerdictStatus.APPROVAL_REQUIRED,
+            "pending_action": pending(),
+            "clarification": clarification(),
+        },
     ],
 )
 def test_inconsistent_verdicts_are_rejected(kwargs):
@@ -253,3 +307,24 @@ def test_verdict_json_roundtrip():
         trace=trace(final_sql="SELECT 1 LIMIT 100", rules_triggered=("limit.default",)),
     )
     assert Verdict.model_validate_json(v.model_dump_json()) == v
+
+
+def test_pending_action_requires_at_least_one_reason():
+    with pytest.raises(ValidationError):
+        PendingAction(sql="SELECT 1", reasons=(), risk_level=RiskLevel.HIGH)
+    with pytest.raises(ValidationError):
+        PendingAction(sql="SELECT 1", reasons=("",), risk_level=RiskLevel.HIGH)
+
+
+def test_pending_action_rejects_blank_sql():
+    with pytest.raises(ValidationError):
+        PendingAction(sql="  ", reasons=("why",), risk_level=RiskLevel.HIGH)
+
+
+def test_guard_policy_defaults_are_fail_safe():
+    policy = GuardPolicy()
+    assert policy.approval_on_bypass_tenant is True
+    with pytest.raises(ValidationError):
+        GuardPolicy(approval_on_bypass_tenant=False, unexpected=True)
+    with pytest.raises(ValidationError):
+        GuardPolicy().approval_on_bypass_tenant = False

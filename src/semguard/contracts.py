@@ -7,7 +7,9 @@ Design rules:
   versions never break the V0.1 contract.
 - The one invariant a consumer can rely on: ``Verdict.sql`` is set **if and only
   if** the status is ALLOW or REWRITE. Executing ``verdict.sql`` can therefore
-  never run something the guard did not approve.
+  never run something the guard did not approve. The SQL an APPROVAL_REQUIRED
+  verdict is waiting on lives in ``pending_action.sql`` instead - a separate
+  field no executor should touch before a human signs off.
 """
 
 from collections.abc import Iterable
@@ -170,6 +172,20 @@ class ProposedQuery(_Strict):
         return value
 
 
+class GuardPolicy(_Strict):
+    """Engine-level switches. Defaults are fail-safe: flipping any of them
+    must be a deliberate host-application decision, documented and audited.
+
+    ``approval_on_bypass_tenant``: when the actor runs with ``bypass_tenant``
+    and the query actually reads tenant-scoped tables, the engine returns
+    APPROVAL_REQUIRED (a human signs off the un-isolated read) instead of
+    letting it execute. Flip to False only for trusted internal tooling: the
+    audit trace still flags every bypass HIGH either way.
+    """
+
+    approval_on_bypass_tenant: bool = True
+
+
 # --------------------------------------------------------------------------- #
 # Outputs
 # --------------------------------------------------------------------------- #
@@ -215,6 +231,21 @@ class Clarification(_Strict):
         return self
 
 
+class PendingAction(_Strict):
+    """What a human is asked to approve, and why.
+
+    ``sql`` is the exact, guard-verified statement that would execute once
+    approved: any pending rewrite is already applied and re-verified, so the
+    approver always reviews the final SQL. It is deliberately NOT
+    ``Verdict.sql`` - an approval-pending verdict is never executable, and no
+    consumer can mistake the pending SQL for an approved one.
+    """
+
+    sql: NonEmptyStr
+    reasons: tuple[NonEmptyStr, ...] = Field(min_length=1)
+    risk_level: RiskLevel
+
+
 class AuditTrace(_Strict):
     """Structured trace attached to every verdict, including REJECT."""
 
@@ -226,16 +257,18 @@ class AuditTrace(_Strict):
     rules_triggered: tuple[str, ...] = ()
     latency_ms: float = Field(ge=0)
     catalog_revision: str | None = None
+    notes: tuple[str, ...] = ()  # free-form rule notes (e.g. a bypass disclosure)
 
 
 class Verdict(_Strict):
-    """Exclusive decision of the guard. See module docstring for the key invariant."""
+    """Exclusive decision of the guard. See module docstring for the key invariants."""
 
     status: VerdictStatus
     sql: str | None = None
     violations: tuple[RuleViolation, ...] = ()
     changes: tuple[RewriteChange, ...] = ()
     clarification: Clarification | None = None
+    pending_action: PendingAction | None = None
     trace: AuditTrace
 
     @property
@@ -250,23 +283,31 @@ class Verdict(_Strict):
             raise ValueError("sql must be set if and only if status is ALLOW or REWRITE")
 
         if status is VerdictStatus.ALLOW:
-            if self.violations or self.changes or self.clarification:
-                raise ValueError("ALLOW carries no violations, changes or clarification")
+            if self.violations or self.changes or self.clarification or self.pending_action:
+                raise ValueError(
+                    "ALLOW carries no violations, changes, clarification or pending action"
+                )
         elif status is VerdictStatus.REWRITE:
             if not self.changes:
                 raise ValueError("REWRITE requires at least one change")
-            if self.violations or self.clarification:
-                raise ValueError("REWRITE carries no violations or clarification")
+            if self.violations or self.clarification or self.pending_action:
+                raise ValueError("REWRITE carries no violations, clarification or pending action")
         elif status is VerdictStatus.REJECT:
             if not self.violations:
                 raise ValueError("REJECT requires at least one violation")
-            if self.changes or self.clarification:
-                raise ValueError("REJECT carries no changes or clarification")
+            if self.changes or self.clarification or self.pending_action:
+                raise ValueError("REJECT carries no changes, clarification or pending action")
         elif status is VerdictStatus.CLARIFY:
             if self.clarification is None:
                 raise ValueError("CLARIFY requires a clarification")
-            if self.changes:
-                raise ValueError("CLARIFY carries no changes")
-        elif status is VerdictStatus.APPROVAL_REQUIRED and self.changes:
-            raise ValueError("APPROVAL_REQUIRED carries no changes")
+            if self.violations or self.changes or self.pending_action:
+                raise ValueError("CLARIFY carries no violations, changes or pending action")
+        elif status is VerdictStatus.APPROVAL_REQUIRED:
+            if self.pending_action is None:
+                raise ValueError("APPROVAL_REQUIRED requires a pending action")
+            if self.violations or self.clarification:
+                raise ValueError("APPROVAL_REQUIRED carries no violations or clarification")
+            # changes are allowed and expected: they document the rewrites the
+            # guard already applied to the pending SQL, so the approver
+            # reviews the final SQL plus every guard modification.
         return self

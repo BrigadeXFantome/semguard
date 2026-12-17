@@ -5,6 +5,8 @@ from semguard.contracts import (
     AuditTrace,
     Clarification,
     ClarificationOption,
+    GuardPolicy,
+    PendingAction,
     ProposedQuery,
     RewriteChange,
     RewriteKind,
@@ -16,12 +18,15 @@ from semguard.contracts import (
     ViolationCode,
     max_risk,
 )
+from semguard.engine import evaluate
 
 __all__ = [
     "ActorContext",
     "AuditTrace",
     "Clarification",
     "ClarificationOption",
+    "GuardPolicy",
+    "PendingAction",
     "ProposedQuery",
     "RewriteChange",
     "RewriteKind",
@@ -31,6 +36,7 @@ __all__ = [
     "Verdict",
     "VerdictStatus",
     "ViolationCode",
+    "evaluate",
     "max_risk",
 ]
 

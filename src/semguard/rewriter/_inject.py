@@ -30,11 +30,15 @@ from semguard.rules.models import AddSoftDeleteFilter, AddTenantFilter
 WhereIntent = AddTenantFilter | AddSoftDeleteFilter
 
 
-def inject_where(parsed: ParsedQuery, intent: WhereIntent) -> None:
-    """Append one safety conjunct to the target scope's WHERE (in place).
+def inject_where(parsed: ParsedQuery, intent: WhereIntent) -> str:
+    """Append one safety conjunct to the target scope's WHERE (in place) and
+    return the exact SQL fragment the generator will print for it.
 
     ``parsed`` is the rewriter's private re-parse; its tree is mutated,
-    never the caller's original IR.
+    never the caller's original IR. The returned fragment comes from the
+    predicate node itself (same dialect, same quoting and escaping rules),
+    so it is the audit-truth of what entered the query - the engine puts it
+    straight into the verdict's ``changes``.
     """
     try:
         scope = parsed.scope(intent.scope_path)
@@ -77,6 +81,10 @@ def inject_where(parsed: ParsedQuery, intent: WhereIntent) -> None:
     # rebuild: an existing OR tree becomes `(a OR b) AND <conjunct>` and
     # can never short-circuit the new conjunct (see _append_conjunct).
     _append_conjunct(select, predicate)
+    # The injected predicate is appended as the LAST top-level conjunct and
+    # is never Paren-wrapped (only pre-existing Connector conjuncts are), so
+    # its standalone print is exactly how it appears in the output SQL.
+    return predicate.sql(dialect=parsed.dialect)
 
 
 def _append_conjunct(select: exp.Select, predicate: exp.Expression) -> None:

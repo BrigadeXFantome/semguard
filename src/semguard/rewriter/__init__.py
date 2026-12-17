@@ -13,6 +13,9 @@ Contract (fail-closed, idempotent by construction):
   safety intent cannot be applied must not run unrewritten;
 - injections are strictly restrictive (top-level AND conjuncts, LIMIT
   narrowed to policy), so the rewritten query can only return fewer rows;
+- every applied intent comes back as an ``AppliedChange`` carrying the exact
+  SQL fragments the generator produced (``before`` / ``after``) - the audit
+  truth of what entered the query, never re-synthesised afterwards;
 - output SQL is canonical (sqlglot generation): keyword casing, spacing
   and redundant parentheses may differ from the input text;
 - with no intents the call is a no-op returning the input SQL verbatim
@@ -32,7 +35,7 @@ from semguard.parser.errors import ParseFailure
 from semguard.rewriter._inject import inject_where
 from semguard.rewriter._limits import apply_limit
 from semguard.rewriter.errors import RewriteError
-from semguard.rewriter.models import RewriteResult
+from semguard.rewriter.models import AppliedChange, RewriteResult
 from semguard.rules.models import (
     AddLimit,
     AddSoftDeleteFilter,
@@ -41,7 +44,7 @@ from semguard.rules.models import (
     RewriteIntent,
 )
 
-__all__ = ["RewriteError", "RewriteResult", "rewrite"]
+__all__ = ["AppliedChange", "RewriteError", "RewriteResult", "rewrite"]
 
 _KNOWN: tuple[type[RewriteIntent], ...] = (
     AddTenantFilter,
@@ -81,11 +84,13 @@ def rewrite(parsed: ParsedQuery, intents: Sequence[RewriteIntent]) -> RewriteRes
             exc.location,
         ) from exc
 
+    applied: list[AppliedChange] = []
     for intent in ordered:
         if isinstance(intent, (AddTenantFilter, AddSoftDeleteFilter)):
-            inject_where(private, intent)
+            applied.append(AppliedChange(intent, None, inject_where(private, intent)))
         elif isinstance(intent, (AddLimit, CapLimit)):
-            apply_limit(private.statement, intent)
+            before, after = apply_limit(private.statement, intent, private.dialect)
+            applied.append(AppliedChange(intent, before, after))
         else:  # pragma: no cover - rewrite() validated the classes already
             raise RewriteError(
                 f"unsupported rewrite intent {type(intent).__name__}",
@@ -95,7 +100,7 @@ def rewrite(parsed: ParsedQuery, intents: Sequence[RewriteIntent]) -> RewriteRes
 
     return RewriteResult(
         sql=private.statement.sql(dialect=private.dialect),
-        applied=tuple(ordered),
+        applied=tuple(applied),
     )
 
 

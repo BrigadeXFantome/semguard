@@ -4,7 +4,8 @@ from pathlib import Path
 import pytest
 
 from semguard.catalog import SemanticCatalog, load_catalog, load_catalog_from_dict
-from semguard.contracts import ActorContext
+from semguard.contracts import ActorContext, GuardPolicy, ProposedQuery, Verdict
+from semguard.engine import evaluate as engine_evaluate
 from semguard.parser import CatalogColumn, ParsedQuery, parse_query
 from semguard.rewriter import RewriteResult, rewrite
 from semguard.rules import RuleReport, evaluate_rules
@@ -12,6 +13,32 @@ from semguard.rules import RuleReport, evaluate_rules
 EXAMPLE_CATALOG = Path(__file__).resolve().parents[1] / "examples" / "catalog.yaml"
 
 ACTOR_DEFAULTS = {"tenant_id": "t1", "role": "analyst"}
+
+
+def propose(
+    sql: str,
+    dialect: str = "postgres",
+    request_id: str | None = None,
+    **actor_kwargs: object,
+) -> ProposedQuery:
+    """Build a ``ProposedQuery`` with the default test actor."""
+    kwargs = {**ACTOR_DEFAULTS, **actor_kwargs}
+    return ProposedQuery(
+        sql=sql,
+        actor=ActorContext(**kwargs),
+        dialect=dialect,
+        request_id=request_id,
+    )
+
+
+def run(
+    catalog: SemanticCatalog,
+    sql: str,
+    policy: GuardPolicy | None = None,
+    **propose_kwargs: object,
+) -> Verdict:
+    """One-shot engine call: build the proposal and evaluate it."""
+    return engine_evaluate(propose(sql, **propose_kwargs), catalog, policy)
 
 
 def evaluate(catalog: SemanticCatalog, sql: str, **actor_kwargs) -> RuleReport:

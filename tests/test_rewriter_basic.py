@@ -150,6 +150,6 @@ def test_applied_intents_are_returned_in_canonical_order(catalog):
     from semguard.rules.models import AddLimit, AddSoftDeleteFilter, AddTenantFilter
 
     result = rewrite_and_verify(catalog, "SELECT id FROM users")
-    kinds = [type(i) for i in result.applied]
+    kinds = [type(c.intent) for c in result.applied]
     # tenant (isolation weight) before soft-delete, limit last
     assert kinds == [AddTenantFilter, AddSoftDeleteFilter, AddLimit]

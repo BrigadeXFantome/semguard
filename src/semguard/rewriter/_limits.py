@@ -5,6 +5,12 @@ set operation). Inner LIMITs bound branches and are none of this module's
 business. A parenthesised wrapper's LIMIT was adopted by the parser as the
 root limit but is not attached to the unwrapped statement, so capping may
 legitimately *attach* a fresh LIMIT - that is still strictly restrictive.
+
+Returns the exact ``(before, after)`` SQL fragments of the LIMIT clause
+(printed by sqlglot from the mutated node, same dialect rules as the final
+generation): ``before`` is None when the clause was added from nothing. An
+OFFSET lives on the SELECT, not inside the Limit node, so the fragments
+stay focused on the count and the offset survives untouched in the output.
 """
 
 from __future__ import annotations
@@ -17,8 +23,12 @@ from semguard.rules.models import AddLimit, CapLimit
 LimitIntent = AddLimit | CapLimit
 
 
-def apply_limit(root: exp.Expression, intent: LimitIntent) -> None:
-    """Attach or replace the outermost LIMIT on ``root`` (in place)."""
+def apply_limit(root: exp.Expression, intent: LimitIntent, dialect: str) -> tuple[str | None, str]:
+    """Attach or replace the outermost LIMIT on ``root`` (in place).
+
+    Returns ``(before, after)``: the exact SQL text of the LIMIT clause
+    before and after the change, for the audit trace.
+    """
     if not isinstance(root, (exp.Select, exp.SetOperation)):
         raise RewriteError(
             f"the outermost node is a {type(root).__name__}, which carries no LIMIT clause",
@@ -44,9 +54,12 @@ def apply_limit(root: exp.Expression, intent: LimitIntent) -> None:
                 "root",
             )
         # Replace only the count expression: a sibling OFFSET survives.
+        before = existing.sql(dialect=dialect)
         existing.set("expression", exp.Literal.number(intent.value))
-    else:
-        # No LIMIT attached to the outermost node: add one. For CapLimit
-        # this is the parenthesised-wrapper case (the adopted limit lived
-        # on the dropped wrapper); for AddLimit the query simply had none.
-        root.set("limit", exp.Limit(expression=exp.Literal.number(intent.value)))
+        return before, existing.sql(dialect=dialect)
+    # No LIMIT attached to the outermost node: add one. For CapLimit
+    # this is the parenthesised-wrapper case (the adopted limit lived
+    # on the dropped wrapper); for AddLimit the query simply had none.
+    node = exp.Limit(expression=exp.Literal.number(intent.value))
+    root.set("limit", node)
+    return None, node.sql(dialect=dialect)

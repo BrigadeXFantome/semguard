@@ -12,15 +12,16 @@ Verdicts: `ALLOW`, `REWRITE`, `CLARIFY`, `APPROVAL_REQUIRED`, `REJECT` (fail-clo
 | 3 | AST parser (scopes, CTE, aliases, joins) | done |
 | 4 | Rules (tenant, soft-delete, PII/sensitivity, joins, functions, limits) | done |
 | 5 | AST rewriter (tenant, soft-delete, LIMIT; idempotent) | done |
-| 6 | Engine (REJECT > REWRITE > ALLOW) + audit trace | next |
-| 7 | Red-Team suite + latency benchmark | |
+| 6 | Decision engine (REJECT > APPROVAL_REQUIRED > CLARIFY > REWRITE > ALLOW) + audit trace + `pending_action` | done |
+| 7 | Red-Team suite + latency benchmark | next |
 
 Foundation verified (Python 3.12, pydantic 2.12, PyYAML 6.0.3, sqlglot 30,
-pytest 9): 413 tests green, `ruff check .` clean, `mypy src` (strict) clean.
+pytest 9): 474 tests green, `ruff check .` clean, `mypy src` (strict) clean.
 Rule red-team: 13/13 independent probes blocked or rewritable, 0 fail-open;
 parser red-team regression: 26/26 still fail-closed; rewriter red-team:
 36/36 independent probes converge (loop clean, idempotent, injection-safe
-round-trips), 0 fail-open.
+round-trips), 0 fail-open; engine red-team: 37/37 independent probes blocked,
+rewritten-verified or approval-gated, 0 fail-open.
 
 ## Dev setup
 
@@ -215,3 +216,59 @@ pytest
   its own probe first. A forged intent reaching an unreachable defensive branch (e.g. a
   set-op container) is stopped by the source-resolution check instead - the message names
   the scope, which is what the agent needs.
+
+## Decisions log (V0.1, increment 6 — decision engine)
+
+- **One precedence, one place**: `REJECT > APPROVAL_REQUIRED > CLARIFY > REWRITE > ALLOW`
+  lives only in `engine/fold.py` (a pure function over typed `DecisionSignals`), and the
+  full matrix is unit-tested even though the V0.1 pipeline emits four of the five statuses:
+  V0.2's ambiguity detectors plug into a folding rule that is already frozen. A violation
+  always wins (no rewrite or question repairs a refused query); approval outranks
+  clarification (a sign-off is not worth delaying); a clarification outranks a rewrite
+  (rewriting an ambiguous query bakes in the wrong reading).
+- **`pending_action` pays the increment-4/5 debt**: APPROVAL_REQUIRED carries
+  `PendingAction(sql, reasons, risk_level)` - the SQL a human is asked to approve.
+  It is deliberately NOT `Verdict.sql`: an approval-pending verdict is never executable,
+  so no executor can confuse the pending SQL for an approved one. `changes` ARE allowed on
+  APPROVAL_REQUIRED (and carried by the engine): the approver reviews the final SQL plus
+  every guard modification. Violations and clarification stay forbidden on it.
+- **Approval is derived from typed facts, never note strings**: the engine triggers
+  APPROVAL_REQUIRED when `actor.bypass_tenant` is set AND the query actually reads
+  tenant-scoped tables (recomputed from the parsed IR, no pattern-matching on rule notes).
+  `GuardPolicy.approval_on_bypass_tenant` defaults to True (fail-safe); flipping it off lets
+  trusted tooling execute, but the trace still flags every bypass HIGH with the tenant
+  rule's note - the documented increment-4 behaviour, now enforced by the engine. Bypass
+  reading only global tables needs no approval: nothing was bypassed.
+- **The verification loop is productionised**: any rewritten SQL is re-parsed and re-run
+  through the rules; a non-empty second report is an INTERNAL_ERROR REJECT at CRITICAL
+  risk (a guard bug must be the loudest verdict), and the engine does one pass, no retries -
+  a query needing a second rewrite is blocked, not looped. The APPROVAL path is no
+  exception: `pending_action.sql` is always guard-verified SQL, so a human only ever
+  signs off SQL the guard itself would pass.
+- **`evaluate()` never raises**: `ParseFailure` folds into a REJECT carrying the parser's
+  own violation code and hint (uniformly HIGH risk: unanalysable means unknown content);
+  `RewriteError` into INTERNAL_ERROR/HIGH (a query whose safety intent cannot be applied
+  must not run unrewritten - and the error's scope location survives into the audit entry);
+  any unexpected exception into INTERNAL_ERROR/CRITICAL with the exception class and text.
+  Red-Team: a rewriter that claims success but drops its filter is caught by the
+  verification loop and blocked (probe + pytest, CRITICAL).
+- **Exact audit fragments, straight from the generator**: the rewriter now returns
+  `AppliedChange(intent, before, after)` where the fragments are printed by sqlglot from
+  the very nodes it built or mutated - `LIMIT 5000` -> `LIMIT 1000` for a cap (an OFFSET
+  lives on the SELECT, not the Limit node, so it survives in the SQL untouched),
+  `users.tenant_id = 't1'` for a conjunct (alias quoting and literal escaping identical to
+  the output). The engine maps them onto the contract `RewriteChange`; no fragment is
+  ever re-synthesised from intent fields, so audit text can never drift from real SQL.
+- **`AuditTrace.notes` added**: rule notes (today: the bypass disclosure) ride in the
+  trace; `rules_triggered` is the sorted union of violations' rule ids, applied intents'
+  rule ids, and the `<RULE_ID>:` prefix of notes (a documented convention - attribution
+  is metadata only, never a decision input; an unconventional note rides verbatim).
+- **Risk aggregation is deterministic**: REJECT keeps the violations' highest risk;
+  parse failures are uniformly HIGH; REWRITE/ALLOW take the highest applied-intent risk
+  with an active bypass raising the floor to HIGH; APPROVAL_REQUIRED is HIGH.
+- **Known limits (increment 6)**: `GuardPolicy` has a single switch today (more triggers
+  - cost, statement shape, actor role - are V0.2/V0.3); how the host application binds an
+  approval to a later execution (approval tokens, TTLs) is out of scope V0.1 - the
+  verdict carries `trace.request_id` (caller-supplied or generated) for correlation;
+  `fold_decision` consumes contract types, so a future CLARIFY source must emit a
+  `Clarification` through the same signal slot.
