@@ -13,6 +13,7 @@ Design rules:
 """
 
 from collections.abc import Iterable
+from datetime import datetime
 from enum import StrEnum
 from typing import Annotated, Literal, Self
 
@@ -106,6 +107,11 @@ class ViolationCode(StrEnum):
     FORBIDDEN_JOIN = "FORBIDDEN_JOIN"
     CARTESIAN_JOIN = "CARTESIAN_JOIN"
     FORBIDDEN_FUNCTION = "FORBIDDEN_FUNCTION"
+    # Approval flow (increment 8)
+    APPROVAL_DENIED = "APPROVAL_DENIED"
+    APPROVAL_EXPIRED = "APPROVAL_EXPIRED"
+    APPROVAL_INVALID = "APPROVAL_INVALID"
+    APPROVAL_STALE = "APPROVAL_STALE"
 
 
 class RewriteKind(StrEnum):
@@ -231,6 +237,11 @@ class Clarification(_Strict):
         return self
 
 
+def _is_naive(value: datetime) -> bool:
+    """A datetime is naive (ambiguous) when it carries no usable offset."""
+    return value.tzinfo is None or value.utcoffset() is None
+
+
 class PendingAction(_Strict):
     """What a human is asked to approve, and why.
 
@@ -239,11 +250,77 @@ class PendingAction(_Strict):
     approver always reviews the final SQL. It is deliberately NOT
     ``Verdict.sql`` - an approval-pending verdict is never executable, and no
     consumer can mistake the pending SQL for an approved one.
+
+    ``approval_token`` / ``expires_at`` (increment 8) are set when the
+    ``evaluate`` call carried an ``ApprovalAuthority``: the token is an
+    HMAC-SHA256 binding of (the pending SQL, the actor identity, the
+    effective request id, the expiry epoch, the risk level, the dialect).
+    Presenting it later - with the same key - is the only way an approved
+    action may resume execution (``evaluate_approval``). Both fields are
+    None together when no authority was supplied: the V0.1 host binds
+    approvals itself.
     """
 
     sql: NonEmptyStr
     reasons: tuple[NonEmptyStr, ...] = Field(min_length=1)
     risk_level: RiskLevel
+    approval_token: NonEmptyStr | None = None
+    expires_at: datetime | None = None
+
+    @model_validator(mode="after")
+    def _token_and_expiry_together(self) -> Self:
+        if (self.approval_token is None) != (self.expires_at is None):
+            raise ValueError(
+                "approval_token and expires_at must be set together (or both omitted)"
+            )
+        if self.expires_at is not None and _is_naive(self.expires_at):
+            raise ValueError("expires_at must carry a timezone (naive datetimes are ambiguous)")
+        return self
+
+
+class ApprovalDecision(StrEnum):
+    """What the human decided about a pending action."""
+
+    APPROVED = "APPROVED"
+    DENIED = "DENIED"
+
+
+class ApproverContext(_Strict):
+    """The human who decided on a pending action, and when.
+
+    ``approver_id`` / ``role`` are audit labels supplied by the host's
+    approval workflow (trusted infrastructure, not agent input). Whether an
+    approver is ALLOWED to approve (segregation of duties, self-approval
+    bans...) is host policy: semguard has no org chart and does not invent
+    one - the identity is recorded verbatim in the audit trace.
+    """
+
+    approver_id: NonEmptyStr
+    role: NonEmptyStr | None = None
+    decided_at: datetime
+
+    @model_validator(mode="after")
+    def _decided_at_is_aware(self) -> Self:
+        if _is_naive(self.decided_at):
+            raise ValueError("decided_at must carry a timezone (naive datetimes are ambiguous)")
+        return self
+
+
+class ApprovalSubmission(_Strict):
+    """The host's decision on a pending action, presented for resumption.
+
+    Everything here comes from the approval workflow (trusted side):
+    ``pending`` is the ``PendingAction`` exactly as the APPROVAL_REQUIRED
+    verdict carried it (token included), and ``original_request_id`` is the
+    ``trace.request_id`` of THAT verdict. ``evaluate_approval`` verifies the
+    pending action's signed token against these - an agent cannot forge any
+    of it without the key.
+    """
+
+    decision: ApprovalDecision
+    approver: ApproverContext
+    pending: PendingAction
+    original_request_id: NonEmptyStr
 
 
 class AuditTrace(_Strict):
@@ -258,6 +335,11 @@ class AuditTrace(_Strict):
     latency_ms: float = Field(ge=0)
     catalog_revision: str | None = None
     notes: tuple[str, ...] = ()  # free-form rule notes (e.g. a bypass disclosure)
+    # Approval flow (increment 8): set on resume verdicts - who decided on
+    # the pending action and which request minted it. None on every verdict
+    # that never went through ``evaluate_approval``.
+    approver: ApproverContext | None = None
+    approved_request_id: NonEmptyStr | None = None
 
 
 class Verdict(_Strict):

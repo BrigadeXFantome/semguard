@@ -278,5 +278,24 @@ def test_engine_never_runs_the_rewriter_on_a_clarified_query(catalog):
     assert "tenant_id = 't1'" not in (v.sql or "")
 
 
+def test_a_carried_ambiguity_survives_the_approval_rewrite(pair_catalog):
+    # Approval outranks clarification, so an APPROVAL-required query may
+    # carry a DISCLOSED ambiguity AND still need a rewrite (here: the LIMIT
+    # guard). The verification loop must not mistake the carried ambiguity
+    # for one the rewrite introduced - only a GAINED ambiguity is a guard
+    # bug (previous probe); a carried one is the approver's disclosed risk.
+    v = run(
+        pair_catalog,
+        "SELECT k FROM t1 JOIN t2 ON t1.k = t2.k",
+        bypass_tenant=True,
+        actor_id="agent-7",
+    )
+    assert v.status is VS.APPROVAL_REQUIRED
+    assert v.pending_action is not None
+    assert any("unresolved ambiguity" in r for r in v.pending_action.reasons)
+    assert v.pending_action.sql.endswith("LIMIT 100")  # the rewrite WAS applied
+    assert v.trace.final_sql == v.pending_action.sql  # and verified
+
+
 if __name__ == "__main__":
     pytest.main()

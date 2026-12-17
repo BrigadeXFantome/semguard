@@ -14,17 +14,24 @@ Verdicts: `ALLOW`, `REWRITE`, `CLARIFY`, `APPROVAL_REQUIRED`, `REJECT` (fail-clo
 | 5 | AST rewriter (tenant, soft-delete, LIMIT; idempotent) | done |
 | 6 | Decision engine (REJECT > APPROVAL_REQUIRED > CLARIFY > REWRITE > ALLOW) + audit trace + `pending_action` | done |
 | 7 | Ambiguity rules (CLARIFY): `R-AMB-001` column readings, `R-CART-001` cartesian-with-declared-join, worst-case lineage | done |
-| 8 | Approval flow: resume/expire an approved `pending_action`, approver identity in the trace | next |
+| 8 | Approval flow: signed `approval_token` + expiry on the pending action, `evaluate_approval` resume gate, approver identity in the trace | done |
+| 9 | V0.1 close-out: out-of-tree approval red-team probes, end-to-end usage example, tag v0.1.0 | next |
 
 Foundation verified (Python 3.12, pydantic 2.12, PyYAML 6.0.3, sqlglot 30,
-pytest 9): 506 tests green, `ruff check .` clean, `mypy src` (strict) clean.
+pytest 9): 553 tests green, `ruff check .` clean, `mypy src` (strict) clean.
 Rule red-team: 13/13 independent probes blocked or rewritable, 0 fail-open;
 parser red-team regression: 26/26 still fail-closed; rewriter red-team:
 36/36 independent probes converge (loop clean, idempotent, injection-safe
 round-trips), 0 fail-open; engine red-team: 37/37 independent probes blocked,
 rewritten-verified or approval-gated, 0 fail-open; ambiguity red-team
 (increment 7): 20/20 probes clarified-or-harder, never executable while
-ambiguous, fold order intact on every signal combination, 0 fail-open.
+ambiguous, fold order intact on every signal combination, 0 fail-open;
+approval red-team (increment 8): 26/26 probes refused - forged or
+transplanted tokens, tampered records at every bound seam, actor and
+tenant-type confusion, dialect and clock games, catalog/policy/flag drift -
+and the only path to ALLOW is the exact approved bytes, the exact actor,
+the same key, inside the TTL, under a world the rules still accept.
+0 fail-open.
 
 ## Dev setup
 
@@ -327,3 +334,73 @@ pytest
   (a candidate REWRITE for a later increment, never a question); "aggregate without
   explicit scope" - no AST-detectable business ambiguity exists there, and the guard
   does not invent policy.
+
+## Decisions log (V0.1, increment 8 — approval flow)
+
+- **An approval authorises exact bytes, and the guard proves them**: when
+  `evaluate` is called with an `ApprovalAuthority` (key + TTL + explicit
+  clock) and the fold lands on APPROVAL_REQUIRED, the pending action is
+  minted with a signed `approval_token` and its `expires_at`:
+  `v1.<b64(canonical JSON)>.<b64(HMAC-SHA256)>`, binding (sha256 of the
+  pending SQL, actor id, type-tagged tenant `i:1` vs `s:1`, effective
+  request id, expiry epoch, risk level, dialect). Without an authority the
+  V0.1 shape is preserved byte for byte (unsigned pending action) - the
+  increment is purely additive. The guard NEVER reads a wall clock: mint,
+  expiry and decided_at sanity all run against the caller-supplied `now`
+  (naive datetimes are rejected at construction - they are ambiguous).
+- **`evaluate_approval` is the only gate from approval to execution**, and
+  its outcome is always ALLOW or a typed REJECT - never REWRITE, CLARIFY or
+  a new pending action: approved bytes execute as approved or not at all.
+  Fixed check order, each failure naming itself: unsigned record
+  (APPROVAL_INVALID) -> token signature (APPROVAL_INVALID at CRITICAL: a
+  failed signature is forgery or a key mismatch, the loudest thing the
+  flow says) -> record coherence at every bound seam (pending SQL vs token
+  vs submitted SQL, expiry, risk, request id, dialect, future-dated
+  decision) -> DENIED (timeless: honored however late, whoever would have
+  executed - nothing a human refused later turns executable) -> EXPIRED
+  (boundary inclusive) -> actor identity (id + type-tagged tenant) ->
+  full rule re-run.
+- **Defense in depth: the approval binds a situation, not just bytes**.
+  The resume path re-runs the whole rule layer under the CURRENT catalog,
+  actor and policy: a column that became PII since mint re-REJECTs verbatim
+  (PII_DENIED), a dropped table re-REJECTs (UNKNOWN_TABLE), revoked bypass
+  flags or a flipped policy make the approved situation nonexistent
+  (APPROVAL_STALE). The approval reasons are recomputed through the SAME
+  function the mint path used (shared derivation is a correctness
+  requirement of the drift check, not a refactor) and must recompute
+  byte-identically, or the approval is stale.
+- **The approver identity rides in every trace**: `AuditTrace.approver`
+  and `approved_request_id` are set on every resume verdict - the ALLOW
+  that executes, the DENIED, the EXPIRED, the INVALID, the STALE - so an
+  auditor never correlates a second log to learn who decided what, when,
+  and on which original request. Approval execution notes also name the
+  approver and the original request in the notes.
+- **Key hygiene is a type-level concern**: `ApprovalKey` rejects short
+  (<16 bytes) and non-bytes secrets, is immutable, hashes and compares as a
+  value, `repr`s as `ApprovalKey(<redacted>)` (it must survive a stack
+  trace without becoming a credential leak), and offers `generate()`
+  (256-bit) for hosts without key management. Verification is
+  constant-time (`hmac.compare_digest`), and the MAC is checked BEFORE the
+  payload is parsed (a probe with a valid MAC over garbage JSON folds into
+  a refusal, never a crash).
+- **Engine bug fixed (found by the increment's own red team, frozen)**: an
+  APPROVAL-required query may carry a DISCLOSED ambiguity (approval
+  outranks clarification, increment 7) AND need a rewrite (e.g. the LIMIT
+  guard). The verification loop used to flag the surviving ambiguity as
+  "introduced by the rewrite" (false INTERNAL_ERROR at CRITICAL). It now
+  distinguishes GAINED from CARRIED clarifications by exact signature
+  (rule id + question, a pure function of the sorted facts): only a NEW
+  ambiguity is a guard bug; a carried one is the approver's disclosed
+  risk.
+- **Known limits (increment 8)**: the guard is stateless - replaying a
+  valid approved record inside its TTL resumes it as many times as the
+  host lets it (counting executions, first-use invalidation and approval
+  persistence are the host executor's job); whether an approver is ALLOWED
+  to approve (self-approval bans, segregation of duties) is host policy -
+  semguard has no org chart and records the identity verbatim; the decision
+  input (`ApprovalSubmission`) comes from the trusted host workflow - an
+  agent cannot forge the token, but a host that lets its agent call
+  `evaluate_approval` with `decision=APPROVED` has already lost; and
+  `request_id` correlation across mint and resume is the host's
+  `trace.request_id` bookkeeping (the token binds it, so a mismatched
+  presentation is refused).

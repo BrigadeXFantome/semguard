@@ -1,11 +1,23 @@
 import copy
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
+from semguard.approval import ApprovalAuthority, ApprovalKey
 from semguard.catalog import SemanticCatalog, load_catalog, load_catalog_from_dict
-from semguard.contracts import ActorContext, GuardPolicy, ProposedQuery, Verdict
+from semguard.contracts import (
+    ActorContext,
+    ApprovalDecision,
+    ApprovalSubmission,
+    ApproverContext,
+    GuardPolicy,
+    PendingAction,
+    ProposedQuery,
+    Verdict,
+)
 from semguard.engine import evaluate as engine_evaluate
+from semguard.engine import evaluate_approval
 from semguard.parser import CatalogColumn, ParsedQuery, parse_query
 from semguard.rewriter import RewriteResult, rewrite
 from semguard.rules import RuleReport, evaluate_rules
@@ -13,6 +25,77 @@ from semguard.rules import RuleReport, evaluate_rules
 EXAMPLE_CATALOG = Path(__file__).resolve().parents[1] / "examples" / "catalog.yaml"
 
 ACTOR_DEFAULTS = {"tenant_id": "t1", "role": "analyst"}
+
+# --------------------------------------------------------------------------- #
+# Approval-flow vocabulary (increment 8): fixed clocks, deterministic mint,
+# one-line mint/resume round trips. The secret is test-only and public here
+# so red-team probes can craft white-box tokens with the real key.
+# --------------------------------------------------------------------------- #
+UTC = UTC
+APPROVAL_SECRET = b"semguard-test-secret-0123456789ab"
+MINT_AT = datetime(2026, 12, 17, 12, 0, tzinfo=UTC)
+RESUME_AT = datetime(2026, 12, 17, 12, 30, tzinfo=UTC)
+APPROVAL_ACTOR = {
+    "tenant_id": "t1",
+    "role": "analyst",
+    "actor_id": "agent-7",
+    "bypass_tenant": True,
+}
+
+
+def authority(
+    now: datetime = MINT_AT,
+    ttl: int = 3600,
+    secret: bytes = APPROVAL_SECRET,
+) -> ApprovalAuthority:
+    """An authority for one guard call; the clock is always explicit."""
+    return ApprovalAuthority(ApprovalKey(secret), ttl, now)
+
+
+def approver(at: datetime = RESUME_AT) -> ApproverContext:
+    return ApproverContext(approver_id="rev-42", role="reviewer", decided_at=at)
+
+
+def mint(catalog, sql, **kwargs) -> Verdict:
+    """Evaluate with an approval authority; returns the mint verdict."""
+    request_id = kwargs.pop("request_id", "req-1")
+    at = kwargs.pop("at", MINT_AT)
+    ttl = kwargs.pop("ttl", 3600)
+    policy = kwargs.pop("policy", None)
+    actor_kwargs = kwargs.pop("actor_kwargs", None) or APPROVAL_ACTOR
+    proposal = propose(sql, request_id=request_id, **actor_kwargs)
+    return engine_evaluate(proposal, catalog, policy, authority=authority(at, ttl))
+
+
+def resume(catalog, verdict: Verdict, **kwargs) -> Verdict:
+    """Present a human decision on ``verdict``'s pending action.
+
+    Defaults mirror the mint side exactly (same SQL bytes, same actor,
+    same key); every keyword exists to break exactly one thing at a time.
+    """
+    pending: PendingAction = kwargs.pop("pending", None) or verdict.pending_action
+    decision = kwargs.pop("decision", ApprovalDecision.APPROVED)
+    at = kwargs.pop("at", RESUME_AT)
+    decided_at = kwargs.pop("decided_at", None)
+    policy = kwargs.pop("policy", None)
+    sql = kwargs.pop("sql", None)
+    if sql is None:
+        sql = pending.sql
+    original_request_id = kwargs.pop("original_request_id", None) or verdict.trace.request_id
+    actor_kwargs = kwargs.pop("actor_kwargs", None) or APPROVAL_ACTOR
+    dialect = kwargs.pop("dialect", "postgres")
+    secret = kwargs.pop("secret", APPROVAL_SECRET)
+    ttl = kwargs.pop("ttl", 3600)  # expiry epoch lives in the token, not here
+    proposal = propose(sql, dialect=dialect, request_id="req-2", **actor_kwargs)
+    submission = ApprovalSubmission(
+        decision=decision,
+        approver=approver(decided_at) if decided_at else approver(at),
+        pending=pending,
+        original_request_id=original_request_id,
+    )
+    return evaluate_approval(
+        proposal, submission, catalog, policy, authority=authority(at, ttl, secret)
+    )
 
 
 def propose(

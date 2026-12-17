@@ -44,9 +44,11 @@ import re
 import time
 from uuid import uuid4
 
+from semguard.approval import ApprovalAuthority
 from semguard.catalog import SemanticCatalog
 from semguard.contracts import (
     ActorContext,
+    ApproverContext,
     AuditTrace,
     Clarification,
     ClarificationOption,
@@ -63,7 +65,7 @@ from semguard.contracts import (
     max_risk,
 )
 from semguard.engine.fold import DecisionSignals, fold_decision
-from semguard.parser import parse_query
+from semguard.parser import ParsedQuery, parse_query
 from semguard.parser.errors import ParseFailure
 from semguard.rewriter import RewriteError, rewrite
 from semguard.rewriter.models import AppliedChange
@@ -101,15 +103,23 @@ def evaluate(
     proposal: ProposedQuery,
     catalog: SemanticCatalog,
     policy: GuardPolicy | None = None,
+    *,
+    authority: ApprovalAuthority | None = None,
 ) -> Verdict:
     """Analyse ``proposal`` and return the guard's exclusive verdict.
 
     Never raises: every failure, expected or not, is folded into a typed
     REJECT carrying an actionable message and hint.
+
+    When ``authority`` is supplied and the fold lands on APPROVAL_REQUIRED,
+    the pending action is minted with a signed ``approval_token`` and its
+    ``expires_at``: that record is what a human approves, and the only thing
+    ``evaluate_approval`` will later accept. Without an authority the verdict
+    is the V0.1 shape (unsigned pending action, host-bound approval).
     """
     started = time.perf_counter()
     try:
-        return _decide(proposal, catalog, policy or GuardPolicy(), started)
+        return _decide(proposal, catalog, policy or GuardPolicy(), started, authority)
     except Exception as exc:  # noqa: BLE001 - the guard must never leak a crash
         return _build(
             proposal=proposal,
@@ -133,6 +143,7 @@ def _decide(
     catalog: SemanticCatalog,
     policy: GuardPolicy,
     started: float,
+    authority: ApprovalAuthority | None = None,
 ) -> Verdict:
     request_id = proposal.request_id or uuid4().hex
     actor = proposal.actor
@@ -183,21 +194,12 @@ def _decide(
         )
 
     # Approval signal: typed facts only - the actor flag plus the
-    # tenant-scoped tables the query actually reads.
-    bypass_tables = sorted(
-        {
-            source.name
-            for _scope, source, table in catalog_sources(parsed)
-            if table.scope == "tenant" and source.name is not None
-        }
-    )
+    # tenant-scoped tables the query actually reads. The SAME derivation
+    # runs on the resume path (increment 8), which byte-compares the
+    # recomputed reasons to the approved ones to detect drift.
+    bypass_tables = _bypass_tables(parsed)
     bypass_active = bool(actor.bypass_tenant and bypass_tables)
-    approval_reasons: tuple[str, ...] = ()
-    if policy.approval_on_bypass_tenant and bypass_active:
-        approval_reasons = (
-            "bypass_tenant is active: tenant isolation was NOT verified for: "
-            + ", ".join(bypass_tables),
-        )
+    approval_reasons = _approval_reasons(actor, policy, bypass_tables)
 
     # Clarification signal: the first finding, deterministically sorted by
     # the rule layer. Folded BEFORE any rewriting on purpose - CLARIFY
@@ -259,7 +261,16 @@ def _decide(
                 notes=report.notes,
                 risk=RiskLevel.HIGH,
             )
-        verified = _verify(rewritten.sql, proposal, actor, catalog)
+        verified = _verify(
+            rewritten.sql,
+            proposal,
+            actor,
+            catalog,
+            carried=tuple(
+                f"{finding.rule_id}:{finding.question}"
+                for finding in report.clarifications
+            ),
+        )
         if verified is not None:
             return _build(
                 proposal=proposal,
@@ -295,20 +306,35 @@ def _decide(
         intent_risks.append(RiskLevel.HIGH)
 
     if status is VerdictStatus.APPROVAL_REQUIRED:
+        pending = PendingAction(
+            sql=final_sql, reasons=approval_reasons, risk_level=RiskLevel.HIGH
+        )
+        notes = all_notes
+        if authority is not None:
+            token, expires_at = authority.mint(
+                final_sql, actor, request_id, proposal.dialect, RiskLevel.HIGH
+            )
+            pending = PendingAction(
+                sql=final_sql,
+                reasons=approval_reasons,
+                risk_level=RiskLevel.HIGH,
+                approval_token=token,
+                expires_at=expires_at,
+            )
+            notes = (
+                *notes,
+                "approval token minted for this request; expires at " + expires_at.isoformat(),
+            )
         return _build(
             proposal=proposal,
             catalog=catalog,
             request_id=request_id,
             started=started,
             status=VerdictStatus.APPROVAL_REQUIRED,
-            pending_action=PendingAction(
-                sql=final_sql,
-                reasons=approval_reasons,
-                risk_level=RiskLevel.HIGH,
-            ),
+            pending_action=pending,
             changes=changes,
-            notes=all_notes,
-            rules_triggered=_rules_triggered(report.violations, applied, all_notes),
+            notes=notes,
+            rules_triggered=_rules_triggered(report.violations, applied, notes),
             risk=RiskLevel.HIGH,
         )
     if status is VerdictStatus.REWRITE:
@@ -337,30 +363,76 @@ def _decide(
     )
 
 
+def _bypass_tables(parsed: ParsedQuery) -> list[str]:
+    """Sorted, unique names of the tenant-scoped tables the query reads."""
+    return sorted(
+        {
+            source.name
+            for _scope, source, table in catalog_sources(parsed)
+            if table.scope == "tenant" and source.name is not None
+        }
+    )
+
+
+def _approval_reasons(
+    actor: ActorContext, policy: GuardPolicy, bypass_tables: list[str]
+) -> tuple[str, ...]:
+    """Approval reasons from typed facts: the bypass flag plus the tenant
+    tables actually read.
+
+    Shared by the mint path (here) and the resume path (increment 8), which
+    byte-compares the recomputed reasons to the approved ones - both sides
+    MUST derive them through this one function or the drift check compares
+    apples to oranges. Deterministic within a semguard version.
+    """
+    if not (actor.bypass_tenant and bypass_tables and policy.approval_on_bypass_tenant):
+        return ()
+    return (
+        "bypass_tenant is active: tenant isolation was NOT verified for: "
+        + ", ".join(bypass_tables),
+    )
+
+
 def _verify(
-    sql: str, proposal: ProposedQuery, actor: ActorContext, catalog: SemanticCatalog
+    sql: str,
+    proposal: ProposedQuery,
+    actor: ActorContext,
+    catalog: SemanticCatalog,
+    carried: tuple[str, ...] = (),
 ) -> list[str] | None:
     """Re-run the guard's own gates on its rewritten output.
 
     Returns None when the output is clean (no violations, no intents left,
-    no new ambiguity, nothing more to rewrite), or the reasons why it is
+    no NEW ambiguity, nothing more to rewrite), or the reasons why it is
     not - the caller folds them into an INTERNAL_ERROR REJECT. One rewrite
     pass, no loop: a query that would need a second pass is a bug, and it
     is blocked. A rewritten query that GAINS an ambiguity is a guard bug
     too: the rewriter only injects source-qualified conjuncts, so it must
     never make a reference ambiguous.
+
+    ``carried`` are the clarification signatures (rule id + question) the
+    ORIGINAL report already carried - today that happens only on the
+    APPROVAL path, where a disclosed ambiguity rides in the pending
+    action's reasons (approval outranks clarification, increment 7). A
+    CARRIED ambiguity surviving the rewrite is not a bug; only a NEW one
+    is: the signature is a pure function of the sorted facts (increment 7
+    docstring), so like-for-like comparison is exact.
     """
     try:
         reparsed = parse_query(sql, proposal.dialect, catalog)
     except ParseFailure as exc:
         return [f"the rewriter produced SQL the parser refuses: {exc.message}"]
     second = evaluate_rules(reparsed, actor)
-    if second.violations or second.intents or second.clarifications:
+    gained = [
+        finding
+        for finding in second.clarifications
+        if f"{finding.rule_id}:{finding.question}" not in carried
+    ]
+    if second.violations or second.intents or gained:
         reasons = [v.message for v in second.violations]
         reasons += [f"still needs a rewrite: {i.description}" for i in second.intents]
         reasons += [
-            f"the rewrite introduced an ambiguity: {c.question}"
-            for c in second.clarifications
+            f"the rewrite introduced an ambiguity: {c.question}" for c in gained
         ]
         return reasons
     return None
@@ -457,6 +529,8 @@ def _build(
     clarification: Clarification | None = None,
     notes: tuple[str, ...] = (),
     rules_triggered: set[str] | None = None,
+    approver: ApproverContext | None = None,
+    approved_request_id: str | None = None,
 ) -> Verdict:
     """Assemble the verdict and its audit trace (latency measured here)."""
     final_sql: str | None = None
@@ -481,5 +555,7 @@ def _build(
             latency_ms=(time.perf_counter() - started) * 1000.0,
             catalog_revision=catalog.revision,
             notes=notes,
+            approver=approver,
+            approved_request_id=approved_request_id,
         ),
     )
