@@ -11,14 +11,16 @@ Verdicts: `ALLOW`, `REWRITE`, `CLARIFY`, `APPROVAL_REQUIRED`, `REJECT` (fail-clo
 | 2 | Semantic catalog schema + strict YAML loader (`catalog/`) | done |
 | 3 | AST parser (scopes, CTE, aliases, joins) | done |
 | 4 | Rules (tenant, soft-delete, PII/sensitivity, joins, functions, limits) | done |
-| 5 | AST rewriter (tenant, soft-delete, LIMIT; idempotent) | next |
-| 6 | Engine (REJECT > REWRITE > ALLOW) + audit trace | |
+| 5 | AST rewriter (tenant, soft-delete, LIMIT; idempotent) | done |
+| 6 | Engine (REJECT > REWRITE > ALLOW) + audit trace | next |
 | 7 | Red-Team suite + latency benchmark | |
 
 Foundation verified (Python 3.12, pydantic 2.12, PyYAML 6.0.3, sqlglot 30,
-pytest 9): 335 tests green, `ruff check .` clean, `mypy src` (strict) clean.
+pytest 9): 413 tests green, `ruff check .` clean, `mypy src` (strict) clean.
 Rule red-team: 13/13 independent probes blocked or rewritable, 0 fail-open;
-parser red-team regression: 26/26 still fail-closed.
+parser red-team regression: 26/26 still fail-closed; rewriter red-team:
+36/36 independent probes converge (loop clean, idempotent, injection-safe
+round-trips), 0 fail-open.
 
 ## Dev setup
 
@@ -145,3 +147,71 @@ pytest
   literal filter inside a subquery does NOT isolate the outer table (the filter must live where
   the read happens - by design); the engine may later collapse duplicate intents from
   equivalent scopes.
+## Decisions log (V0.1, increment 5 - rewriter)
+
+- **The input IR is never mutated**: `ParsedQuery` is the audit evidence of what the actor
+  sent. `rewrite(parsed, intents)` re-parses `parsed.sql` (scope paths are deterministic by
+  construction) and transforms only its private tree. Zero node-mapping assumptions between
+  an original and a copied AST; cost is one extra parse on the REWRITE path only (ALLOW
+  executes the actor's SQL untouched). The engine (increment 6) re-parses the output and
+  re-runs the rules to verify: the report must come back empty - that loop is also what
+  every rewriter test asserts.
+- **Fail-closed on every intent**: known class (default-deny for future intent kinds),
+  resolvable scope path, matching catalog source, declared convention column
+  (`tenant_column` of a tenant-scoped table / `soft_delete_column`), sane limit value,
+  no AddLimit+CapLimit conflict, AddLimit refuses to relax an existing LIMIT (rewrites are
+  strictly restrictive by construction). Any failure raises `RewriteError` (message, hint,
+  location) for the engine to fold into a REJECT - a query whose safety intent cannot be
+  applied must not run unrewritten.
+- **ScopeNode gained `node`** (the scope's own `exp.Select` / `exp.SetOperation`): intents
+  carry scope paths, the rewriter resolves them on its private re-parse. Set-op containers
+  have no FROM/WHERE, so WHERE intents can only ever target leaf scopes; the LIMIT intents
+  attach to the outermost node (`ParsedQuery.statement`).
+- **Tenant literal is always a QUOTED string**: an int literal against a varchar column
+  fails outright on PostgreSQL, while a string literal against an int column coerces on all
+  three engines and re-parses back to the same value (the guard's own verification accepts
+  it). Escaping is the generator's job: `'; DROP TABLE users;--` as a tenant value becomes
+  an inert literal and round-trips exactly (probe-verified).
+- **Identifier fidelity**: the qualifier reuses the query's own alias/table identifier node
+  (quoting and case preserved: `"Users".tenant_id` for `FROM users AS "Users"`); the column
+  part is a catalog name (validated lowercase `[a-z_][a-z0-9_]*`) emitted unquoted - every
+  supported dialect folds unquoted identifiers to lowercase, matching the catalog's case.
+- **OR must be wrapped, literally**: the sqlglot generator NEVER infers precedence
+  parentheses for hand-built trees (the parser represents them as explicit `Paren` nodes).
+  Building `And(this=Or(...), ...)` by hand silently produces `a OR b AND tenant_filter` -
+  the filter applying to ONE disjunct only. Found by the red-team loop before it could
+  ship. The rewriter rebuilds the conjunct chain through sqlglot's `and_` (Connector-class
+  operands get explicit `Paren`s; the chain prints flat `a AND b AND c`).
+- **`copy=False` is load-bearing**: sqlglot's `and_`/`condition` copy operands by default;
+  copying a subquery-bearing predicate (EXISTS / IN(SELECT) / scalar subquery in WHERE)
+  duplicates it and silently DETACHES the inner scope's node - later intents targeting that
+  scope mutate a node the generator never prints, and their filters are LOST (fail-open).
+  Identity over the whole private tree is what makes multi-scope rewriting sound; the
+  detachment regression is frozen in the red-team suite.
+- **Canonical output**: sqlglot generation normalises keyword casing (`count(*)` ->
+  `COUNT(*)`), spacing, `orders o` -> `orders AS o`, and drops redundant parentheses - a
+  wrapper `(SELECT ...) LIMIT 5000` is emitted as `SELECT ... LIMIT 1000` (semantics
+  preserved: the parens grouped nothing else). Generation is a fixed point:
+  parse(gen(parse(sql))) == gen(parse(sql)) (asserted in the loop).
+- **Intents are applied in canonical order** regardless of caller input order:
+  per scope, per source, tenant before soft-delete (isolation weight reads first), LIMIT
+  last; duplicates collapse. Deterministic SQL for the same intents + query.
+- **Idempotence proof protocol**: `parse -> rules -> rewrite -> re-parse -> rules` must
+  yield zero violations and zero intents, `tables_read()` and every scope's projections
+  (name + lineage) are unchanged, and re-rewriting is a no-op. Frozen in
+  `tests/conftest.py::rewrite_and_verify` and run by every rewriter test (78 tests),
+  plus 36 independent probes across postgres/duckdb/snowflake (script
+  `scripts/probe_rewriter_redteam.py`).
+- **`ParseFailure` is no longer a frozen dataclass exception**: frozen dataclass exceptions
+  forbid the `__traceback__`/`__cause__` writes that Python-level re-raise paths (pytest,
+  contextlib) perform - found when a rewriter test made pytest's machinery blow up instead
+  of presenting the failure. The fields moved to a frozen payload composed inside the
+  exception (public surface unchanged: `.code/.message/.hint/.location`), which stays
+  read-only and value-typed.
+- **Known limits (increment 5)**: JOIN USING hides the joined columns from the unqualified
+  namespace - the rewriter injects side-qualified references (`t1.tenant_id = '...'`),
+  which resolve on the three target engines and in the guard's own re-parse (probe-verified
+  on the pair catalog); if a fourth dialect treats USING differently, that behaviour needs
+  its own probe first. A forged intent reaching an unreachable defensive branch (e.g. a
+  set-op container) is stopped by the source-resolution check instead - the message names
+  the scope, which is what the agent needs.

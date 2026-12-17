@@ -492,3 +492,26 @@ def test_catalog_column_is_hashable_and_printable():
 def test_parsed_query_is_the_same_tree_as_statement(catalog):
     q = parse("SELECT id FROM orders", catalog)
     assert q.statement.sql(dialect=D).replace(" ", "").upper().startswith("SELECT")
+
+
+def test_parse_failure_survives_python_level_reraise(catalog):
+    """The exception survives the traceback writes that pytest /
+    contextlib re-raise paths perform, while its fields stay read-only.
+
+    Found by the rewriter tests (increment 5): a frozen-dataclass
+    exception made pytest's machinery blow up with FrozenInstanceError
+    instead of presenting the ParseFailure."""
+    import pytest
+
+    from semguard.parser import ParseFailure
+
+    with pytest.raises(ParseFailure) as excinfo:
+        parse("SELECT * FROM missing_table", catalog)
+    failure = excinfo.value
+
+    # Python-level re-raise machinery (pytest, contextlib) does this
+    failure.__traceback__ = failure.__traceback__  # must not raise
+
+    # the payload stays read-only
+    with pytest.raises(AttributeError):
+        failure.message = "tampered"  # type: ignore[misc]

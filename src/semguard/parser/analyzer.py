@@ -1645,6 +1645,8 @@ class _Analyzer:
 
     # -- freeze -------------------------------------------------------------
     def _freeze(self, m: _MScope) -> ScopeNode:
+        scope_node = m.scope.expression
+        assert isinstance(scope_node, exp.Expression)  # Scope is typed as the broad exp.Expr
         return ScopeNode(
             path=m.path,
             kind=m.kind,
@@ -1655,6 +1657,7 @@ class _Analyzer:
             equi_predicates=tuple(m.equi),
             outputs=tuple(m.outputs),
             limit=m.limit,
+            node=scope_node,
             predicates=tuple(m.predicates),
             functions=tuple(m.functions),
             children=tuple(self._freeze(c) for c in m.children),

@@ -1,1 +1,155 @@
-"""Implemented in a later increment (see README roadmap)."""
+"""AST rewriter: applies the rule layer's intents to a private re-parse.
+
+Contract (fail-closed, idempotent by construction):
+
+- the input ``ParsedQuery`` is NEVER mutated: it is the audit evidence of
+  what the actor sent. The rewriter re-parses ``parsed.sql`` - scope paths
+  are deterministic, so the intents' locations resolve identically - and
+  transforms only its private tree;
+- every intent is validated against that re-parse before application
+  (known class, resolvable scope path, matching catalog source, declared
+  convention column, sane limit): anything else raises ``RewriteError``
+  and the engine (increment 6) folds it into a REJECT - a query whose
+  safety intent cannot be applied must not run unrewritten;
+- injections are strictly restrictive (top-level AND conjuncts, LIMIT
+  narrowed to policy), so the rewritten query can only return fewer rows;
+- output SQL is canonical (sqlglot generation): keyword casing, spacing
+  and redundant parentheses may differ from the input text;
+- with no intents the call is a no-op returning the input SQL verbatim
+  (an ALLOW verdict executes the actor's SQL untouched).
+
+Idempotence is proven by the engine's verification loop: re-parse the
+output and re-run the rules - the report must come back with no
+violations and no intents. Every rewriter test runs exactly that loop.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+from semguard.parser import ParsedQuery, parse_query
+from semguard.parser.errors import ParseFailure
+from semguard.rewriter._inject import inject_where
+from semguard.rewriter._limits import apply_limit
+from semguard.rewriter.errors import RewriteError
+from semguard.rewriter.models import RewriteResult
+from semguard.rules.models import (
+    AddLimit,
+    AddSoftDeleteFilter,
+    AddTenantFilter,
+    CapLimit,
+    RewriteIntent,
+)
+
+__all__ = ["RewriteError", "RewriteResult", "rewrite"]
+
+_KNOWN: tuple[type[RewriteIntent], ...] = (
+    AddTenantFilter,
+    AddSoftDeleteFilter,
+    AddLimit,
+    CapLimit,
+)
+
+
+def rewrite(parsed: ParsedQuery, intents: Sequence[RewriteIntent]) -> RewriteResult:
+    """Apply ``intents`` to ``parsed`` and return the rewritten SQL.
+
+    Raises ``RewriteError`` (fail-closed) if any intent cannot be applied
+    safely; nothing is executed, the decision belongs to the engine.
+    """
+    if not intents:
+        return RewriteResult(sql=parsed.sql, applied=())
+    for intent in intents:
+        # Default deny happens before any ordering work: a future intent
+        # kind must teach the rewriter explicitly before the engine ever
+        # routes it here.
+        if not isinstance(intent, _KNOWN):
+            raise RewriteError(
+                f"unsupported rewrite intent {type(intent).__name__}",
+                "this intent kind needs explicit rewriter support",
+                None,
+            )
+    ordered = _canonical_order(intents)
+    _check_limit_conflicts(ordered)
+
+    try:
+        private = parse_query(parsed.sql, parsed.dialect, parsed.catalog)
+    except ParseFailure as exc:
+        raise RewriteError(
+            f"the rewriter could not re-parse the query: {exc.message}",
+            "this is a semguard bug; please report it",
+            exc.location,
+        ) from exc
+
+    for intent in ordered:
+        if isinstance(intent, (AddTenantFilter, AddSoftDeleteFilter)):
+            inject_where(private, intent)
+        elif isinstance(intent, (AddLimit, CapLimit)):
+            apply_limit(private.statement, intent)
+        else:  # pragma: no cover - rewrite() validated the classes already
+            raise RewriteError(
+                f"unsupported rewrite intent {type(intent).__name__}",
+                "this intent kind needs explicit rewriter support",
+                None,
+            )
+
+    return RewriteResult(
+        sql=private.statement.sql(dialect=private.dialect),
+        applied=tuple(ordered),
+    )
+
+
+def _canonical_order(intents: Sequence[RewriteIntent]) -> list[RewriteIntent]:
+    """Deduplicate, then sort so the output is reproducible regardless of
+    the caller's ordering.
+
+    WHERE conjuncts come first, grouped by scope, then source, with the
+    tenant filter before the soft-delete filter of the same source
+    (isolation weight reads first). LIMIT intents come last: they attach
+    to the outermost node, not to a scope.
+    """
+    unique: list[RewriteIntent] = []
+    seen: set[RewriteIntent] = set()
+    for intent in intents:
+        if intent not in seen:
+            seen.add(intent)
+            unique.append(intent)
+
+    def sort_key(intent: RewriteIntent) -> tuple[str, str, int, str, str]:
+        if isinstance(intent, (AddLimit, CapLimit)):
+            return ("1", "", 0, "", intent.rule_id)
+        if isinstance(intent, AddTenantFilter):
+            return ("0", intent.scope_path, 0, intent.source_key, intent.column)
+        if isinstance(intent, AddSoftDeleteFilter):
+            return ("0", intent.scope_path, 1, intent.source_key, intent.column)
+        raise RewriteError(
+            f"unsupported rewrite intent {type(intent).__name__}",
+            "this intent kind needs explicit rewriter support",
+            None,
+        )  # pragma: no cover - rewrite() validated the classes already
+
+    return sorted(unique, key=sort_key)
+
+
+def _check_limit_conflicts(ordered: Sequence[RewriteIntent]) -> None:
+    """Defensive: the limit rule emits at most one intent per query."""
+    adds = [i for i in ordered if isinstance(i, AddLimit)]
+    caps = [i for i in ordered if isinstance(i, CapLimit)]
+    if adds and caps:
+        raise RewriteError(
+            "conflicting limit intents: both add a default and cap the outermost LIMIT",
+            "send at most one limit intent",
+            "root",
+        )
+    if len(adds) > 1:
+        raise RewriteError(
+            f"multiple add-default limit intents: {sorted({a.value for a in adds})}",
+            "send at most one limit intent",
+            "root",
+        )
+    if len(caps) > 1:
+        raise RewriteError(
+            f"multiple cap limit intents: {sorted({c.value for c in caps})}",
+            "send at most one limit intent",
+            "root",
+        )

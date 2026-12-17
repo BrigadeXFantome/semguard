@@ -7,9 +7,10 @@ frozen dataclasses keep the hot path cheap. Equality is identity
 (``eq=False``): structural comparison of AST-backed objects would be both
 expensive and misleading.
 
-Consumers MUST treat the IR as read-only. The sqlglot tree reachable from
-``ParsedQuery.statement`` and ``Source.node`` is shared with the parse; the
-rewriter deep-copies it before any transformation.
+Consumers MUST treat the IR as read-only: ``ParsedQuery`` is the audit
+evidence of what the actor sent. The rewriter never mutates it - it
+re-parses the SQL (scope paths are deterministic) and transforms only its
+private tree.
 """
 
 from collections.abc import Iterator
@@ -221,7 +222,13 @@ class LimitInfo:
 
 @dataclass(frozen=True, eq=False)
 class ScopeNode:
-    """One analyzed scope (root, CTE, subquery, derived table, union branch)."""
+    """One analyzed scope (root, CTE, subquery, derived table, union branch).
+
+    ``node`` is the scope's own AST node: the ``exp.Select`` for ordinary
+    scopes, the ``exp.SetOperation`` for a set-op container. The rewriter
+    uses it (on its private re-parse) to inject WHERE conjuncts at the
+    exact location the rules' scope paths point at.
+    """
 
     path: str  # "root", "cte:recent", "root/sq:1", "root/branch:2"
     kind: str  # "root" | "cte" | "subquery" | "derived" | "setop_branch"
@@ -232,6 +239,7 @@ class ScopeNode:
     equi_predicates: tuple[EquiJoinPredicate, ...]
     outputs: tuple[OutputColumn, ...]
     limit: LimitInfo | None
+    node: exp.Expression
     predicates: tuple[PredicateFact, ...] = ()
     functions: tuple[FunctionUse, ...] = ()
     children: tuple["ScopeNode", ...] = field(default=())
