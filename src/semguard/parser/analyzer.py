@@ -718,6 +718,7 @@ class _Analyzer:
         value = scope.sources.get(key)
         target = value if isinstance(value, Scope) else None
         target_node = self._nodes.get(target) if target is not None else None
+        working_table = False
         if target is not None and target_node is None:
             # Synthetic scope sqlglot builds for the working table of a
             # recursive CTE: its expression IS the anchor branch's expression.
@@ -730,6 +731,13 @@ class _Analyzer:
                 ),
                 None,
             )
+            # This source reads a recursive CTE's WORKING TABLE (the anchor
+            # branch it binds to): mark it so downstream facts (the policy
+            # cost model, increment 13) can count a recursion without
+            # leaning on front-end internals. The anchor branch's own
+            # same-named reference binds to the real catalog table
+            # (PostgreSQL, increment 12) and is NOT a working-table read.
+            working_table = target_node is not None
         if target is None and isinstance(node, exp.Subquery):
             # Key mismatch fallback (quoted aliases): bind by inner expression.
             for candidate in scope.sources.values():
@@ -783,7 +791,7 @@ class _Analyzer:
                 catalog_table=None,
                 column_aliases=columns,
                 scope_path=target_node.path,
-                recursive_anchor_path=None,
+                recursive_anchor_path=target_node.path if working_table else None,
                 node=node,
             )
         if target is not None and not anchor_self:

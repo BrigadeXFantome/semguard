@@ -328,3 +328,31 @@ def test_guard_policy_defaults_are_fail_safe():
         GuardPolicy(approval_on_bypass_tenant=False, unexpected=True)
     with pytest.raises(ValidationError):
         GuardPolicy().approval_on_bypass_tenant = False
+
+
+def test_guard_policy_escalation_triggers_default_off():
+    # V0.1 behaviour, byte for byte: a default policy arms no new trigger
+    policy = GuardPolicy()
+    assert policy.approval_roles == frozenset()
+    assert policy.approval_cost_over is None
+    assert policy.approval_on_star_select is False
+
+
+def test_guard_policy_roles_are_exact_and_duplicate_free():
+    with pytest.raises(ValidationError, match="list of role labels"):
+        GuardPolicy(approval_roles="analyst")  # no bare-string shorthand
+    with pytest.raises(ValidationError, match="non-empty strings"):
+        GuardPolicy(approval_roles=["analyst", "  "])
+    with pytest.raises(ValidationError, match="duplicate approval role 'analyst'"):
+        GuardPolicy(approval_roles=["analyst", "analyst"])
+    with pytest.raises(ValidationError, match="whitespace padding"):
+        GuardPolicy(approval_roles=[" analyst"])  # actor labels are stripped: never matches
+    # case variants are DISTINCT labels - matching never folds case
+    policy = GuardPolicy(approval_roles=["Admin", "admin"])
+    assert policy.approval_roles == frozenset({"Admin", "admin"})
+
+
+def test_guard_policy_ceiling_is_non_negative():
+    with pytest.raises(ValidationError):
+        GuardPolicy(approval_cost_over=-1)
+    assert GuardPolicy(approval_cost_over=0).approval_cost_over == 0

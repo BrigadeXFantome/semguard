@@ -65,6 +65,7 @@ from semguard.contracts import (
     max_risk,
 )
 from semguard.engine.fold import DecisionSignals, fold_decision
+from semguard.engine.triggers import policy_reasons
 from semguard.parser import ParsedQuery, parse_query
 from semguard.parser.errors import ParseFailure
 from semguard.rewriter import RewriteError, rewrite
@@ -195,13 +196,15 @@ def _decide(
             risk=max_risk(v.risk for v in report.violations),
         )
 
-    # Approval signal: typed facts only - the actor flag plus the
-    # tenant-scoped tables the query actually reads. The SAME derivation
-    # runs on the resume path (increment 8), which byte-compares the
-    # recomputed reasons to the approved ones to detect drift.
+    # Approval signal: typed facts only - the bypass flag plus the
+    # tenant-scoped tables the query actually reads, plus every armed
+    # policy trigger (roles, estimated cost, star selects - increment 13).
+    # The SAME derivation runs on the resume path (increment 8), which
+    # byte-compares the recomputed reasons to the approved ones to detect
+    # drift.
     bypass_tables = _bypass_tables(parsed)
     bypass_active = bool(actor.bypass_tenant and bypass_tables)
-    approval_reasons = _approval_reasons(actor, policy, bypass_tables)
+    approval_reasons = _approval_reasons(parsed, actor, policy)
 
     # Clarification signal: the first finding, deterministically sorted by
     # the rule layer. Folded BEFORE any rewriting on purpose - CLARIFY
@@ -377,22 +380,32 @@ def _bypass_tables(parsed: ParsedQuery) -> list[str]:
 
 
 def _approval_reasons(
-    actor: ActorContext, policy: GuardPolicy, bypass_tables: list[str]
+    parsed: ParsedQuery, actor: ActorContext, policy: GuardPolicy
 ) -> tuple[str, ...]:
     """Approval reasons from typed facts: the bypass flag plus the tenant
-    tables actually read.
+    tables actually read, plus every armed policy trigger (increment 13).
 
     Shared by the mint path (here) and the resume path (increment 8), which
     byte-compares the recomputed reasons to the approved ones - both sides
     MUST derive them through this one function or the drift check compares
-    apples to oranges. Deterministic within a semguard version.
+    apples to oranges. Deterministic within a semguard version, and
+    rewrite-invariant: every fact below survives the rewriter's WHERE
+    injections, LIMIT additions/caps, wrapper-OFFSET transplants and
+    synonym renames untouched, so mint-time (original parse) and
+    resume-time (verified SQL) derivations agree byte for byte. That is
+    why the cost model counts structural fan-out only - a "missing
+    LIMIT" surcharge, for instance, would flip between the two parses
+    (the rewriter adds the LIMIT) and break approved approvals.
     """
+    bypass_tables = _bypass_tables(parsed)
     if not (actor.bypass_tenant and bypass_tables and policy.approval_on_bypass_tenant):
-        return ()
-    return (
-        "bypass_tenant is active: tenant isolation was NOT verified for: "
-        + ", ".join(bypass_tables),
-    )
+        reasons: tuple[str, ...] = ()
+    else:
+        reasons = (
+            "bypass_tenant is active: tenant isolation was NOT verified for: "
+            + ", ".join(bypass_tables),
+        )
+    return (*reasons, *policy_reasons(parsed, actor, policy))
 
 
 def _verify(

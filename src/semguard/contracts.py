@@ -193,9 +193,77 @@ class GuardPolicy(_Strict):
     APPROVAL_REQUIRED (a human signs off the un-isolated read) instead of
     letting it execute. Flip to False only for trusted internal tooling: the
     audit trace still flags every bypass HIGH either way.
+
+    Increment 13 adds three DECLARATIVE ESCALATION TRIGGERS, all
+    default-off, so a default ``GuardPolicy()`` behaves exactly like the
+    V0.1 single-switch policy. Every trigger can only ESCALATE a verdict to
+    APPROVAL_REQUIRED - never relax one - and each reason it raises is
+    derived from typed facts through ``_approval_reasons``, recomputed
+    byte-identically on the approval-resume path: a config change between
+    mint and resume makes the approval stale (fail-closed), never silently
+    effective.
+
+    ``approval_roles``: host role labels whose EVERY query needs sign-off.
+    Exact, case-sensitive string equality - ``role`` stays an audit label
+    (it grants nothing by itself); the policy adds scrutiny to a label, it
+    never assigns rights to one.
+
+    ``approval_cost_over``: escalate when the estimated query cost is
+    STRICTLY ABOVE this ceiling (0 is a valid ceiling: every query that
+    reads anything escalates; ``SELECT 1`` costs 0). The estimate is the
+    frozen additive model ``v1`` (see ``semguard.engine.triggers``):
+    catalog source occurrences + join edges + set-operation containers +
+    OFFSET pages + recursive CTEs at weight 10. It counts structural
+    fan-out, never data volume, and is deliberately rewrite-invariant so
+    mint-time and resume-time derivations agree byte for byte.
+
+    ``approval_on_star_select``: escalate any query that contains a star
+    select (unenumerated output columns) anywhere in the tree - root, CTE
+    or subquery. A star that would already REJECT (sensitive columns behind
+    it) still rejects: violations outrank approval. The write half of the
+    statement-shape trigger family cannot exist on this read-only engine -
+    DML is rejected fail-closed long before the policy layer runs; it
+    lands with DML support (V0.3+).
     """
 
     approval_on_bypass_tenant: bool = True
+    approval_roles: frozenset[str] = frozenset()
+    approval_cost_over: int | None = Field(default=None, ge=0)
+    approval_on_star_select: bool = False
+
+    @field_validator("approval_roles", mode="before")
+    @classmethod
+    def _approval_roles_exact(cls, value: object) -> object:
+        """Role labels must be duplicate-free, non-empty, unpadded strings.
+
+        Matching is EXACT and case-sensitive - 'Admin' and 'admin' are
+        legitimately two distinct labels. But ``ActorContext.role`` is a
+        ``NonEmptyStr``: the ACTOR side strips whitespace on entry, so a
+        policy entry with padding (' admin') could never match anything -
+        a silent config no-op. Padding on the policy side is therefore a
+        load-time error (fail-closed), and a duplicate exact string is a
+        config mistake the loader refuses. A bare string is refused too:
+        security config is explicit, no single-role shorthand.
+        """
+        if isinstance(value, str) or not isinstance(value, Iterable):
+            raise ValueError("approval_roles must be a list of role labels, not a bare value")
+        items = list(value)
+        seen: set[str] = set()
+        for item in items:
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError(
+                    f"approval_roles entries must be non-empty strings, got {item!r}"
+                )
+            if item != item.strip():
+                raise ValueError(
+                    f"approval_roles entry {item!r} carries whitespace padding - "
+                    "actor role labels are stripped by the contract, so a padded "
+                    "policy entry would never match (silent no-op)"
+                )
+            if item in seen:
+                raise ValueError(f"duplicate approval role {item!r}")
+            seen.add(item)
+        return frozenset(items)
 
 
 # --------------------------------------------------------------------------- #

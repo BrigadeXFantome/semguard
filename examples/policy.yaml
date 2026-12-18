@@ -1,0 +1,30 @@
+# Example semguard policy (increment 13).
+#
+# The policy is ENGINE configuration: it travels in its own YAML file and
+# is loaded with semguard.policy.load_policy(...). Every trigger below is
+# optional and default-off - an absent file, or an empty one, means the
+# V0.1 behaviour exactly: the single bypass-tenant approval gate.
+#
+# Reminder: a policy trigger can only ESCALATE a verdict to
+# APPROVAL_REQUIRED (a human signs off before execution); it can never
+# relax a rule, grant a sensitivity or skip a guard.
+
+# V0.1 switch, unchanged: a bypass_tenant actor reading tenant-scoped
+# tables needs sign-off. Keep it true unless the host is trusted tooling.
+approval_on_bypass_tenant: true
+
+# Role labels (EXACT, case-sensitive match) whose every query needs
+# sign-off. 'Admin' and 'admin' are two distinct labels here; a duplicate
+# entry is a load-time error.
+approval_roles: [junior_analyst, intern]
+
+# Escalate when the estimated cost (frozen additive model v1: catalog
+# source occurrences + join edges + set-operation containers + OFFSET
+# pages + recursive CTEs at weight 10) is STRICTLY ABOVE the ceiling.
+# Omit the key (or leave it null) to disarm; 0 escalates every query
+# that reads anything.
+approval_cost_over: 12
+
+# Escalate any query containing a star select (unenumerated output
+# columns), anywhere in the tree - root, CTE or subquery.
+approval_on_star_select: true

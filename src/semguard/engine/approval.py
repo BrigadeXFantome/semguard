@@ -74,7 +74,6 @@ from semguard.engine.pipeline import (
     _PARSER_RULE,
     _approval_reasons,
     _build,
-    _bypass_tables,
     _internal_violation,
     _rules_triggered,
 )
@@ -327,7 +326,12 @@ def _decide_approval(
         )
 
     # Any drift that is not a plain rule violation makes the approval
-    # stale: the situation the human signed off no longer exists.
+    # stale: the situation the human signed off no longer exists. The
+    # reasons rederive through the SAME single function as the mint path
+    # (bypass facts plus every armed policy trigger - increment 13), so
+    # the byte-comparison below is like-for-like: a trigger that fired at
+    # mint and no longer fires (or a new one that fires) means the policy
+    # changed under the approval, and the approval dies with it.
     stale: list[str] = []
     stale += [
         f"the query would now need a rewrite: {intent.description}"
@@ -337,7 +341,7 @@ def _decide_approval(
         f"the query now raises a clarification: {finding.question}"
         for finding in report.clarifications
     ]
-    recomputed = _approval_reasons(actor, policy, _bypass_tables(parsed))
+    recomputed = _approval_reasons(parsed, actor, policy)
     if recomputed != pending.reasons:
         stale.append(
             "the approval reasons no longer recompute identically "

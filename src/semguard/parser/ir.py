@@ -61,9 +61,14 @@ class Source:
     ``key`` is the referenceable name (alias, or the table/CTE name itself;
     ``""`` for an anonymous derived table). ``node`` is the sqlglot node the
     source came from (exp.Table or exp.Subquery), for inspection only.
-    ``recursive_anchor`` is set only for the self-reference of a recursive
-    CTE: lineage then follows the anchor branch's outputs.
-
+    ``recursive_anchor_path`` (increment 13, previously declared but never
+    set) marks a read of a recursive CTE's WORKING TABLE: the path of the
+    anchor-branch scope the synthetic working-table binding resolves to.
+    It is the one deterministic, front-end-independent fact that lets
+    downstream consumers (the policy cost model) count a recursion. The
+    anchor branch's own same-named reference binds to the real catalog
+    table instead (PostgreSQL, increment 12) and stays unmarked; a plain
+    (non-recursive) CTE never carries it.
     ``requested_name`` (increment 11) is set when the actor wrote a declared
     SYNONYM instead of the canonical table name: ``name`` then holds the
     canonical name (every rule downstream analyses the canonical table),

@@ -25,6 +25,7 @@ from semguard import (
     ApprovalKey,
     ApprovalSubmission,
     ApproverContext,
+    GuardPolicy,
     ProposedQuery,
     Verdict,
     VerdictStatus,
@@ -215,10 +216,84 @@ def main() -> None:
         and {c.kind.value for c in v9.changes} == {"RENAME_TABLE"},
     )
 
+    # 10 - APPROVAL_REQUIRED: declarative policy triggers (increment 13) ------
+    # same analyst, same catalog: the DEPLOYMENT armed a cost ceiling and
+    # listed a role, and an ordinary guarded join now needs a human - with
+    # reasons the approver can audit, signed like any approval
+    sql10 = (
+        "SELECT o.status FROM orders o JOIN users u ON o.user_id = u.id "
+        "WHERE o.tenant_id = 't1' AND o.deleted_at IS NULL "
+        "AND u.tenant_id = 't1' AND u.deleted_at IS NULL LIMIT 20"
+    )
+    armed = GuardPolicy(approval_cost_over=2, approval_roles={"analyst"})
+    v10 = evaluate(
+        ProposedQuery(sql=sql10, actor=ANALYST, request_id="demo-10"),
+        catalog,
+        armed,
+        authority=ApprovalAuthority(key, 3600, MINT_AT),
+    )
+    show(
+        "10. APPROVAL_REQUIRED - armed policy triggers (listed role, cost over ceiling)",
+        sql10,
+        ANALYST,
+        v10,
+    )
+    record(
+        "policy triggers escalate with auditable reasons, signed pending action",
+        v10.status is VerdictStatus.APPROVAL_REQUIRED
+        and not v10.executable
+        and any(r.startswith("role 'analyst'") for r in v10.pending_action.reasons)
+        and any(
+            r.startswith("estimated cost 3 is over the policy ceiling 2")
+            for r in v10.pending_action.reasons
+        )
+        and v10.pending_action.approval_token is not None,
+    )
+
+    pending10 = v10.pending_action
+    assert pending10 is not None
+
+    def submit10(policy: GuardPolicy) -> Verdict:
+        proposal = ProposedQuery(sql=pending10.sql, actor=ANALYST, request_id="demo-10b")
+        submission = ApprovalSubmission(
+            decision=ApprovalDecision.APPROVED,
+            approver=APPROVER,
+            pending=pending10,
+            original_request_id="demo-10",
+        )
+        return evaluate_approval(
+            proposal,
+            submission,
+            catalog,
+            policy,
+            authority=ApprovalAuthority(key, 3600, RESUME_AT),
+        )
+
+    v10b = submit10(armed)
+    show("10b. The human approves - armed triggers recompute identically",
+         pending10.sql, ANALYST, v10b)
+    record(
+        "approved bytes allowed under the unchanged policy",
+        v10b.status is VerdictStatus.ALLOW and v10b.sql == pending10.sql,
+    )
+
+    drifted = GuardPolicy(approval_cost_over=99, approval_roles={"analyst"})
+    v10c = submit10(drifted)
+    show("10c. The ceiling was relaxed after mint - the approval is stale",
+         pending10.sql, ANALYST, v10c)
+    record(
+        "policy drift between mint and resume refuses the approval",
+        v10c.status is VerdictStatus.REJECT
+        and v10c.violations[0].code.value == "APPROVAL_STALE",
+    )
+
     # The one invariant an executor can rely on, demonstrated live ---------------
     record(
         "invariant: sql is set iff the verdict is executable",
-        all(v.executable == (v.sql is not None) for v in (v1, v2, v3, v4, v5, v6, v7, v8, v9)),
+        all(
+            v.executable == (v.sql is not None)
+            for v in (v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v10b, v10c)
+        ),
     )
 
     unexpected = [name for name, ok in checks if not ok]

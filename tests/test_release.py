@@ -37,6 +37,8 @@ def test_end_to_end_example_runs_clean_and_prints_every_verdict() -> None:
         "OFFSET_TOO_DEEP",
         "9. REWRITE",
         "RENAME_TABLE",
+        "10. APPROVAL_REQUIRED",
+        "APPROVAL_STALE",
         "0 unexpected",
     ):
         assert marker in result.stdout, marker

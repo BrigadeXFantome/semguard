@@ -19,9 +19,10 @@ Verdicts: `ALLOW`, `REWRITE`, `CLARIFY`, `APPROVAL_REQUIRED`, `REJECT` (fail-clo
 | 10 | OFFSET guard `R-OFFSET-001` (per-scope deep-window check, `max_offset` policy, additive wrapper shapes fail-closed, wrapper-clause transplant in the rewriter), tag v0.2.0 | done |
 | 11 | Table synonyms `R-SYN-001` (catalog-declared, mono-target by construction; parser resolves to the canonical table, `SYNONYM_COLLISION` refusals for taken keys / twins / CTE captures / correlated captures; AST rename of the reference, name-qualifications and qualified stars) | done |
 | 12 | CTE-first binding closed out: the increment-11 "aliased CTE binds to the table" debt disproven (32 probe forms, sqlglot 30.40 and 30.41), the contract frozen (C1–C4 suite) and a divergence net wired into the parser (own path-based visibility, cross-checked both ways, recursive-anchor exception) | done |
+| 13 | `GuardPolicy` declarative escalation triggers: `approval_roles` (exact, case-sensitive), `approval_cost_over` (frozen additive cost model v1), `approval_on_star_select`; strict standalone YAML policy loader (`semguard.policy`); `recursive_anchor_path` wired in the parser | done |
 
 Foundation verified (Python 3.12, pydantic 2.14, PyYAML 6.0.5, sqlglot 30.41,
-pytest 9.2): 750 tests green, `ruff check .` clean, `mypy src` (strict) clean.
+pytest 9.2): 801 tests green, `ruff check .` clean, `mypy src` (strict) clean.
 Rule red-team: 13/13 independent probes blocked or rewritable, 0 fail-open;
 parser red-team regression: 26/26 still fail-closed; rewriter red-team:
 36/36 independent probes converge (loop clean, idempotent, injection-safe
@@ -317,8 +318,10 @@ python examples/end_to_end.py   # five-verdict walkthrough on a frozen clock
   parse failures are uniformly HIGH; REWRITE/ALLOW take the highest applied-intent risk
   with an active bypass raising the floor to HIGH; APPROVAL_REQUIRED is HIGH.
 - **Known limits (increment 6)**: `GuardPolicy` has a single switch today (more triggers
-  - cost, statement shape, actor role - are V0.2/V0.3); how the host application binds an
-  approval to a later execution (approval tokens, TTLs) is out of scope V0.1 - the
+  - cost, statement shape, actor role - are V0.2/V0.3; the role/cost/star half is CLOSED
+  in increment 13 below - the write half of statement shape waits for DML); how the
+  host application binds an approval to a later execution (approval tokens, TTLs) is
+  out of scope V0.1 - the
   verdict carries `trace.request_id` (caller-supplied or generated) for correlation;
   `fold_decision` consumes contract types, so a future CLARIFY source must emit a
   `Clarification` through the same signal slot.
@@ -494,7 +497,8 @@ python examples/end_to_end.py   # five-verdict walkthrough on a frozen clock
 - **Known limits (V0.1, deliberate, for V0.2+)**: OFFSET is unguarded (closed
   in increment 10); a single-target table synonym is a REWRITE candidate,
   not a question (closed in increment 11); `GuardPolicy` has one switch
-  (cost/shape/role triggers later); the guard stores nothing, so replay
+  (role/cost/star triggers closed in increment 13; DML shape triggers wait
+  for DML support); the guard stores nothing, so replay
   counting, first-use invalidation and denial persistence are host-executor
   duties.
 
@@ -701,3 +705,92 @@ python examples/end_to_end.py   # five-verdict walkthrough on a frozen clock
   canonically: 750 tests green, 32 out-of-tree probe forms, 0 fail-open -
   and the sealed archive's full suite was re-run green from its own
   extracted copy on BOTH front-ends (sqlglot 30.40 and 30.41).
+
+## Decisions log (V0.2, increment 13 — GuardPolicy declarative escalation triggers)
+
+- **The debt, closed where it was declared.** Increment 6 froze `GuardPolicy`
+  with a single switch and promised "more triggers - cost, statement shape,
+  actor role". This increment ships the three trigger families that CAN fire
+  on a read-only engine, all default-off, so a default policy behaves exactly
+  like V0.1 (the 750 pre-increment tests run unchanged, byte for byte):
+  `approval_roles` (host role labels whose every query needs sign-off),
+  `approval_cost_over` (a numeric ceiling) and `approval_on_star_select`.
+  The write half of statement shape cannot exist yet: DML is REJECTED
+  fail-closed before the policy layer ever runs, so a "writes need approval"
+  switch would be dead config; it lands with DML support (V0.3+), and the
+  read half shipped instead - the star select, a read whose output columns
+  are unenumerated.
+- **A trigger can only escalate.** Every trigger adds APPROVAL reasons to the
+  same typed-facts derivation the bypass gate already used (`_approval_reasons`,
+  now `(parsed, actor, policy)`); the fold order, the HIGH risk floor and the
+  `pending_action` contract are untouched. A REJECT never becomes an approval
+  (violations outrank it), a CLARIFY under an armed trigger discloses the
+  unresolved question in the pending reasons (approval outranks clarify,
+  frozen order), and an armed trigger that does not fire changes nothing.
+- **The cost model is a frozen, versioned formula - `v1`.**
+  `estimated_cost = catalog source occurrences + join edges + set-operation
+  containers + OFFSET pages + recursive CTEs at weight 10`, every component
+  counted from the resolved IR across all scopes, every number carried into
+  the approval reason so the approver signs off an auditable breakdown, not a
+  black box. Structural fan-out only: no EXPLAIN, no row counts, no database
+  round-trip - the guard stays deterministic and offline. Escalation is
+  STRICTLY above the ceiling (boundary pinned by test); 0 is a valid ceiling
+  that escalates every query reading anything (`SELECT 1` costs 0 and stays
+  executable); recursion carries a flat weight 10 so ordinary ceilings cannot
+  silently clear a lone WITH RECURSIVE - the one construct whose runtime the
+  AST cannot bound.
+- **Mint/resume symmetry is the hard constraint, and it shaped the model.**
+  Approval reasons are derived at MINT from the ORIGINAL parse, then
+  recomputed at RESUME from the guard-verified REWRITTEN SQL and
+  byte-compared (increment 8's drift check). Every cost component is therefore
+  REWRITE-INVARIANT by construction: the rewriter's WHERE injections, LIMIT
+  additions/caps, wrapper-OFFSET transplants and synonym renames cannot
+  change a source, join, setop, page, star or recursion count. That is exactly
+  why the model has NO "missing LIMIT" surcharge - the rewriter adds the
+  LIMIT, so such a term would flip between the two parses and void every
+  minted approval. A config change in either direction (tightened OR relaxed)
+  makes the approval APPROVAL_STALE, never silently effective; the red-team
+  pins both directions plus the unchanged-policy ALLOW round trip.
+- **`recursive_anchor_path` is wired - an IR contract completed, not new
+  parser behaviour.** The field was declared in the IR ("set only for the
+  self-reference of a recursive CTE") but never populated: the cost model
+  needs a front-end-independent recursion fact, so the analyzer now marks
+  sources bound to a recursive CTE's synthetic working-table scope with the
+  anchor branch's path. No rule, lineage or binding decision changes (the
+  C1-C4 suite and all 750 prior tests stay green); the anchor branch's own
+  same-named reference still binds to the real table (PostgreSQL, increment
+  12) and is counted as a plain source, not a recursion.
+- **Roles stay audit labels - the policy adds scrutiny, never rights.**
+  Matching is exact, case-sensitive string equality ('Admin' and 'admin' are
+  two labels); actor labels are stripped by the `ActorContext` contract, so a
+  padded policy entry could never match and is a LOAD error instead of a
+  silent no-op; duplicates and bare strings are refused too. The trigger maps
+  label -> sign-off, the opposite direction of a role-to-rights mapping.
+- **Declarative YAML, in its own file.** The policy is engine configuration,
+  not data model: `semguard.policy.load_policy` reads a standalone YAML file
+  with the same strict loader as the catalog (duplicate keys hard-error),
+  located pydantic issues (`PolicyError`), size and UTF-8 guards. `examples/
+  policy.yaml` documents every switch and is loaded by a test so it can
+  never rot. Nothing moved into the catalog: swapping guard behaviour must
+  not touch the business model.
+- **Red-team (out of tree, 7/7 PASS, 0 fail-open)**: cost invariance swept
+  across every rewriter pass; split-query cost bypass probed (a heavy query
+  over the ceiling can be split into cheap halves - per-statement semantics,
+  documented: session-level rate limiting is host infrastructure, and the
+  probe verifies the ceiling stays exact per request); role case-spoofing
+  ('Admin'/'ADMIN'/'aDmIn' never escalate) and whitespace normalisation
+  (padded labels DO escalate - stripped by the contract, fail-safe);
+  determinism across runs; a full boundary sweep; config drift staling
+  minted approvals in both directions; armed triggers never relaxing a
+  REJECT.
+- **Known limits (deliberate)**: the estimate counts structure, not data -
+  a big scan is a cheap query (LIMIT the output, not the cost); the
+  aggregate ceiling can be diluted across requests (per-statement guard,
+  host does rate limiting); recursion is charged a flat 10, not its real
+  iteration count (unknowable from the AST); DML shape triggers wait for
+  DML. The next step is the increment-14 debt: replayable HMAC tokens
+  inside the TTL (one-time-use registry), the last stateless compromise
+  before V0.2 closes.
+- Everything re-enters the guard canonically: 801 tests green, 7/7
+  red-team probes, `ruff` clean, `mypy --strict` clean, and the sealed
+  archive's full suite re-ran green from its own extracted copy.
