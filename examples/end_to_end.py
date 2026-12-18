@@ -199,10 +199,26 @@ def main() -> None:
         and not v8.executable,
     )
 
+    # 9 - REWRITE: a declared synonym is a mapping, never a question ----------
+    sql9 = (
+        "SELECT status FROM factures "
+        "WHERE tenant_id = 't1' AND deleted_at IS NULL LIMIT 10"
+    )
+    v9 = evaluate(ProposedQuery(sql=sql9, actor=ANALYST, request_id="demo-9"), catalog)
+    show("9. REWRITE - a declared synonym is canonicalised", sql9, ANALYST, v9)
+    record(
+        "synonym renamed to the canonical table, guards intact",
+        v9.status is VerdictStatus.REWRITE
+        and v9.executable
+        and "FROM orders" in (v9.sql or "")
+        and "factures" not in (v9.sql or "")
+        and {c.kind.value for c in v9.changes} == {"RENAME_TABLE"},
+    )
+
     # The one invariant an executor can rely on, demonstrated live ---------------
     record(
         "invariant: sql is set iff the verdict is executable",
-        all(v.executable == (v.sql is not None) for v in (v1, v2, v3, v4, v5, v6, v7, v8)),
+        all(v.executable == (v.sql is not None) for v in (v1, v2, v3, v4, v5, v6, v7, v8, v9)),
     )
 
     unexpected = [name for name, ok in checks if not ok]

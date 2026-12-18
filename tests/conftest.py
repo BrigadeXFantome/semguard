@@ -221,6 +221,42 @@ def pair_catalog() -> SemanticCatalog:
 
 
 @pytest.fixture
+def synonym_catalog() -> SemanticCatalog:
+    """Tenant tables with declared synonyms (increment 11).
+
+    ``orders`` answers to ``factures`` and ``bills``; the join to ``users``
+    is declared so synonym rewrites stay testable against the declared-join
+    and cartesian rules too.
+    """
+    return load_catalog_from_dict(
+        {
+            "schema_version": 1,
+            "tables": {
+                "orders": {
+                    "scope": "tenant",
+                    "tenant_column": "tenant_id",
+                    "soft_delete_column": "deleted_at",
+                    "synonyms": ["factures", "bills"],
+                    "columns": {
+                        "id": {},
+                        "tenant_id": {},
+                        "deleted_at": {},
+                        "user_id": {},
+                        "status": {},
+                    },
+                },
+                "users": {
+                    "scope": "tenant",
+                    "tenant_column": "tenant_id",
+                    "columns": {"id": {}, "tenant_id": {}, "email": "pii"},
+                },
+            },
+            "joins": [{"left": "orders.user_id", "right": "users.id"}],
+        }
+    )
+
+
+@pytest.fixture
 def valid_catalog_dict() -> dict:
     """Smallest valid catalog; tests mutate a deep copy to break one thing at a time."""
     return copy.deepcopy(

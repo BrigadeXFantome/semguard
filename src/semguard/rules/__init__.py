@@ -19,6 +19,7 @@ from semguard.rules import (
     offset,
     sensitivity,
     softdelete,
+    synonyms,
     tenant,
 )
 from semguard.rules.models import (
@@ -28,6 +29,7 @@ from semguard.rules.models import (
     CapLimit,
     ClarifyFinding,
     Outcome,
+    RenameTable,
     RewriteIntent,
     RuleReport,
     violation,  # re-exported for rule modules
@@ -39,6 +41,7 @@ __all__ = [
     "AddTenantFilter",
     "CapLimit",
     "ClarifyFinding",
+    "RenameTable",
     "RewriteIntent",
     "RuleReport",
     "evaluate_rules",
@@ -57,6 +60,7 @@ _CHECKERS = (
     functions.check,
     limits.check,
     offset.check,
+    synonyms.check,
     ambiguity.check,
 )
 
@@ -89,6 +93,6 @@ def evaluate_rules(parsed: ParsedQuery, actor: ActorContext) -> RuleReport:
 
 
 def _intent_sort_key(intent: RewriteIntent) -> tuple[str, str, str]:
-    if isinstance(intent, (AddTenantFilter, AddSoftDeleteFilter)):
+    if isinstance(intent, (AddTenantFilter, AddSoftDeleteFilter, RenameTable)):
         return (intent.rule_id, intent.scope_path, intent.source_key)
     return (intent.rule_id, "", "")

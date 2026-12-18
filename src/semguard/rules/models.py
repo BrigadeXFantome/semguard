@@ -48,6 +48,24 @@ class CapLimit(RewriteIntent):
 
 
 @dataclass(frozen=True)
+class RenameTable(RewriteIntent):
+    """Substitute a declared synonym with the canonical table name.
+
+    Emitted by R-SYN-001 for every catalog source the actor addressed
+    through a synonym. ``requested`` is the written (synonym) name and
+    ``canonical`` the declared table name; the rewriter rewrites the FROM
+    reference and every name-qualification of that source, alias untouched.
+    Deterministic by construction: the catalog validates that a synonym
+    maps to exactly one table, so the rename is a mapping, never a question.
+    """
+
+    scope_path: str
+    source_key: str
+    requested: str  # the synonym as written in the SQL text
+    canonical: str  # the declared table name the catalog resolves it to
+
+
+@dataclass(frozen=True)
 class ClarifyOption:
     """One verified answer to a clarification question.
 

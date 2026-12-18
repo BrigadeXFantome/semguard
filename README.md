@@ -17,9 +17,10 @@ Verdicts: `ALLOW`, `REWRITE`, `CLARIFY`, `APPROVAL_REQUIRED`, `REJECT` (fail-clo
 | 8 | Approval flow: signed `approval_token` + expiry on the pending action, `evaluate_approval` resume gate, approver identity in the trace | done |
 | 9 | V0.1 close-out: end-to-end usage example (tested by the release suite), public API at the package top level, approval red-team hardening (canonical-epoch tokens) + 19 out-of-tree probes, tag v0.1.0 | done |
 | 10 | OFFSET guard `R-OFFSET-001` (per-scope deep-window check, `max_offset` policy, additive wrapper shapes fail-closed, wrapper-clause transplant in the rewriter), tag v0.2.0 | done |
+| 11 | Table synonyms `R-SYN-001` (catalog-declared, mono-target by construction; parser resolves to the canonical table, `SYNONYM_COLLISION` refusals for taken keys / twins / CTE captures / correlated captures; AST rename of the reference, name-qualifications and qualified stars) | done |
 
 Foundation verified (Python 3.12, pydantic 2.14, PyYAML 6.0.5, sqlglot 30.41,
-pytest 9.2): 646 tests green, `ruff check .` clean, `mypy src` (strict) clean.
+pytest 9.2): 711 tests green, `ruff check .` clean, `mypy src` (strict) clean.
 Rule red-team: 13/13 independent probes blocked or rewritable, 0 fail-open;
 parser red-team regression: 26/26 still fail-closed; rewriter red-team:
 36/36 independent probes converge (loop clean, idempotent, injection-safe
@@ -52,6 +53,23 @@ rewritten wrapper-offset SQL is byte-stable on re-evaluation; and the two
 documented freezes are frozen in the suite: per-scope multi-hop stacking (each
 hop individually verified) and keyset pagination (a WHERE filter, not an
 OFFSET - undetectable by a syntactic guard).
+
+Synonym red-team (increment 11, out of tree): 29 independent probes, 0
+fail-open - every mapping shape (bare, aliased, second synonym, mixed-case
+fold, quoted lowercase, CTE body, UNION branch, aliased self-join of two
+synonyms, qualified stars, COUNT-qualified stars, correlated
+qualifications, GROUP BY/ORDER BY, alias named like the canonical name)
+rewrites to SQL that re-enters the guard as an ALLOW, byte-stable; every
+collision and capture shape (canonical key taken by a bare table, an alias
+or a derived table; two bare synonyms of one physical table; visible CTE
+named like the canonical table, from the root or an outer scope;
+correlated references captured by a local source, an intermediate scope
+source, and the NEGATIVE probe - a deeper derived table is not on the
+resolution path and must NOT be refused; quoted mixed-case and undeclared
+names stay unknown) is refused with `SYNONYM_COLLISION` and never
+rewritten; the approval path only ever signs canonical bytes, the approved
+bytes resume to ALLOW, resubmitting the synonym SQL under the approval is
+refused; and a forged canonical target dies in the rewriter's default-deny.
 
 ## Dev setup
 
@@ -474,9 +492,10 @@ python examples/end_to_end.py   # five-verdict walkthrough on a frozen clock
   is executable, and no INTERNAL_ERROR leaks out of the flow.
 - **Known limits (V0.1, deliberate, for V0.2+)**: OFFSET is unguarded (closed
   in increment 10); a single-target table synonym is a REWRITE candidate,
-  not a question; `GuardPolicy` has one switch (cost/shape/role triggers
-  later); the guard stores nothing, so replay counting, first-use
-  invalidation and denial persistence are host-executor duties.
+  not a question (closed in increment 11); `GuardPolicy` has one switch
+  (cost/shape/role triggers later); the guard stores nothing, so replay
+  counting, first-use invalidation and denial persistence are host-executor
+  duties.
 
 ## Decisions log (V0.2, increment 10 — the OFFSET guard, tag v0.2.0)
 
@@ -542,3 +561,74 @@ python examples/end_to_end.py   # five-verdict walkthrough on a frozen clock
   (`WHERE id > x`) positions windows without any OFFSET and is
   indistinguishable from legitimate filtering by a syntactic guard - volume
   and anomaly detection are host-executor duties, not the guard's.
+
+## Decisions log (V0.2, increment 11 — table synonyms, `R-SYN-001`)
+
+- **A synonym is a mapping, so it is a rewrite, never a question.** In a
+  validated catalog a synonym resolves to exactly ONE table: declaring it
+  per-table (`synonyms: [factures, bills]` under `orders`) makes a shared
+  synonym a load error, a reflexive one too, and so is colliding with any
+  declared table name - so multi-target synonym ambiguity cannot exist by
+  construction, and CLARIFY (a reading the catalog cannot decide) is
+  architecturally out of scope here. The parser resolves the written name
+  at binding time (`Source.requested_name` records the gap,
+  `Source.name` holds the canonical), so every downstream rule - tenant,
+  soft-delete, sensitivity, joins, lineage - analyses the canonical table
+  exactly as if the agent had written it; only the SQL text still carries
+  the synonym, and only `R-SYN-001` does anything about that: one
+  `RenameTable` intent per synonym source.
+- **The rename is a substitution the catalog declares equal.** The
+  rewriter mutates the `FROM` reference, every name-qualification of that
+  source in the renamed scope (including qualified stars and
+  `COUNT(f.*)`, whose qualification lives on the `Column` holding the
+  `Star`, not on the recorded `Star` node), and every correlated
+  qualification that resolves out to that source (located through the
+  parsed facts, never by walking inner trees: an inner scope may shadow
+  the written name locally). Renames run BEFORE the WHERE injections in
+  the canonical order, so injected conjuncts qualify canonically from the
+  moment they exist; alias-based references never change. The rewriter's
+  default-deny re-validates the exact gap (`requested`/`canonical`
+  against the re-parse) and refuses a rename onto itself - a forged or
+  stale intent dies as `RewriteError`, and the engine folds that into a
+  REJECT.
+- **The canonical name must be free to take inside THIS query.** A blind
+  textual substitution can rebind the renamed references onto something
+  else, so `R-SYN-001` refuses (`SYNONYM_COLLISION`, MEDIUM) when: another
+  source of the scope is already referenceable under the canonical name
+  (a CTE, a derived table, an aliased source - `FROM factures, orders`
+  would print two referenceable `orders`); two unaliased sources resolve
+  to one physical table (`FROM factures, bills` - the rewritten FROM
+  would duplicate the table name the engine itself rejects); a CTE
+  visible from the renamed scope carries the canonical name (a FROM
+  reference resolves against visible CTEs first, so
+  `WITH orders AS (...) SELECT ... FROM factures` would silently read the
+  CTE - refused, aliased occurrence or not); or a correlated
+  name-qualification would be captured on its way out (a local or
+  intermediate-scope source, or a visible CTE, offering the canonical
+  name rebinds `factures.x` after the rename). Visibility is decided from
+  the scope paths the parser already produces (`root/cte:NAME` declares
+  a CTE of `root`), and a scope BETWEEN the reference and the renamed one
+  is on the resolution chain while a derived table INSIDE the subquery is
+  not (a child scope, not an ancestor) - the red-team freezes both
+  directions. Every refusal names the conflicting construct and the way
+  out (alias the occurrence, or rename the CTE); a corrected query
+  converges on the next turn.
+- **Fold order untouched.** A synonym collision is an ordinary violation:
+  it outranks a clarification (masked in the trace notes) and the
+  pending question; an ambiguous synonym query is a CLARIFY, never a
+  rewrite (rewriting it would bake the wrong reading into SQL); the
+  APPROVAL path rewrites first, so `pending_action.sql` is always the
+  verified canonical SQL - a human only ever signs canonical bytes, and
+  resubmitting the synonym SQL under that approval is refused as a
+  different action. The e2e demo gains step 9 (a synonym canonicalised,
+  guards intact) and the release suite freezes it.
+- **Known limits (V0.2, deliberate)**: renaming cannot see through a
+  catalog that redefines a synonym at runtime (the catalog is immutable
+  and the MAC-bound approval flow already refuses world drift); and the
+  parser binds an ALIASED FROM reference (`WITH orders AS (...) SELECT *
+  FROM orders o`) to the TABLE, not to the visible CTE - a latent V0.1
+  modelling gap this increment's CTE-capture refusal keeps unreachable
+  through synonyms, but which deserves its own parser fix (bind the FROM
+  by its written name against visible CTEs first, aliased or not) in a
+  later increment. Everything a rename touches re-enters the guard
+  canonically: 29 red-team probes, 0 fail-open.

@@ -76,6 +76,7 @@ from semguard.rules.models import (
     AddSoftDeleteFilter,
     AddTenantFilter,
     CapLimit,
+    RenameTable,
     RewriteIntent,
     RuleReport,
 )
@@ -90,6 +91,7 @@ _KINDS: dict[type[RewriteIntent], RewriteKind] = {
     AddSoftDeleteFilter: RewriteKind.ADD_SOFT_DELETE_FILTER,
     AddLimit: RewriteKind.ADD_LIMIT,
     CapLimit: RewriteKind.CAP_LIMIT,
+    RenameTable: RewriteKind.RENAME_TABLE,
 }
 
 # Rule notes follow the "<RULE_ID>: text" convention (see the rule layer's
@@ -471,7 +473,7 @@ def _clarification_of(report: RuleReport) -> tuple[Clarification | None, tuple[s
 def _to_change(change: AppliedChange) -> RewriteChange:
     """Project a rewriter ``AppliedChange`` onto the public contract."""
     intent = change.intent
-    if isinstance(intent, (AddTenantFilter, AddSoftDeleteFilter)):
+    if isinstance(intent, (AddTenantFilter, AddSoftDeleteFilter, RenameTable)):
         scope = intent.scope_path
     else:
         scope = "root"

@@ -90,6 +90,14 @@ class TableDef(_Strict):
 
     ``scope`` is mandatory (no default): a table is either tenant-scoped (and then
     ``tenant_column`` is required) or explicitly global (reference data).
+
+    ``synonyms`` (increment 11) are alternative names the table answers to.
+    A synonym resolves to exactly ONE table - the one declaring it: two
+    tables listing the same synonym is a load error (``SemanticCatalog``
+    validates that cross-table), so multi-target synonym ambiguity cannot
+    exist in a validated catalog. A single-target synonym is a deterministic
+    mapping: the guard rewrites the reference to the canonical name instead
+    of asking a question.
     """
 
     description: str | None = None
@@ -97,12 +105,32 @@ class TableDef(_Strict):
     tenant_column: Identifier | None = None
     soft_delete_column: Identifier | None = None
     columns: dict[Identifier, ColumnDef] = Field(min_length=1)
+    synonyms: tuple[Identifier, ...] = ()
 
     @field_validator("columns", mode="before")
     @classmethod
     def _columns_unique(cls, value: Any) -> Any:
         if isinstance(value, Mapping):
             _reject_case_collisions(value, "column")
+        return value
+
+    @field_validator("synonyms", mode="before")
+    @classmethod
+    def _synonyms_unique(cls, value: Any) -> Any:
+        # Fail-closed on duplicates BEFORE normalisation hides them: the
+        # Identifier constraint lowercases silently, so ['Factures', 'factures']
+        # would otherwise collapse to one entry with no error at all.
+        if isinstance(value, (set, frozenset)):
+            # A set's iteration order is unstable; sort for determinism.
+            value = sorted(value, key=str.lower)
+        if isinstance(value, (list, tuple)):
+            seen: set[str] = set()
+            for item in value:
+                lowered = str(item).strip().lower()
+                if lowered in seen:
+                    raise ValueError(f"duplicate synonym '{item}'")
+                seen.add(lowered)
+            return tuple(value)
         return value
 
     @model_validator(mode="after")
@@ -200,11 +228,59 @@ class SemanticCatalog(_Strict):
             seen.add(key)
         return self
 
+    @model_validator(mode="after")
+    def _check_synonyms(self) -> Self:
+        """Every synonym names exactly one table, and no declared table name.
+
+        Fail-closed at load time, where the invariants are cheapest to
+        enforce and impossible to violate later:
+        - a table listing its own name as a synonym is a declaration mistake;
+        - a synonym colliding with ANY declared table name would shadow that
+          table (the catalog is keyed by bare name, the parser resolves
+          table names first);
+        - two tables sharing a synonym would make the mapping
+          multi-target - and a multi-target synonym is a question, not a
+          deterministic rewrite, which is out of scope on purpose.
+        """
+        owner: dict[str, str] = {}
+        for name, table in self.tables.items():
+            for synonym in table.synonyms:
+                if synonym == name:
+                    raise ValueError(
+                        f"table '{name}' lists itself as its own synonym - "
+                        "a synonym must be a different name"
+                    )
+                if synonym in self.tables:
+                    raise ValueError(
+                        f"synonym '{synonym}' of table '{name}' collides with the "
+                        "declared table name - every table name is unique already"
+                    )
+                if synonym in owner:
+                    raise ValueError(
+                        f"synonym '{synonym}' is declared by tables '{owner[synonym]}' "
+                        f"and '{name}': a synonym maps to exactly one table"
+                    )
+                owner[synonym] = name
+        return self
+
     # ------------------------------------------------------------------ #
     # Lookups (inputs are normalised; unknown names return None / False)
     # ------------------------------------------------------------------ #
     def table(self, name: str) -> TableDef | None:
         return self.tables.get(name.lower())
+
+    def synonym(self, name: str) -> str | None:
+        """Canonical table name a synonym resolves to (None if not a synonym).
+
+        Only called on a ``table()`` miss, so a linear scan is fine; the
+        load-time cross-table validation guarantees at most one owner, so
+        the first hit IS the answer.
+        """
+        lowered = name.lower()
+        for table_name, table in self.tables.items():
+            if lowered in table.synonyms:
+                return table_name
+        return None
 
     def column(self, table: str, column: str) -> ColumnDef | None:
         table_def = self.table(table)

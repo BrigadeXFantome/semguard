@@ -375,3 +375,83 @@ def test_error_lists_every_issue_with_its_path(valid_catalog_dict):
         load_catalog_from_dict(broken(valid_catalog_dict, two_faults))
     assert len(exc.value.issues) >= 2
     assert any(i.startswith("tables.orders.scope") for i in exc.value.issues)
+
+
+# --------------------------------------------------------------------------- #
+# Table synonyms (increment 11)
+# --------------------------------------------------------------------------- #
+def _with_synonyms(base: dict, table: str, synonyms: object) -> dict:
+    def mutate(d):
+        d["tables"][table]["synonyms"] = synonyms
+
+    return broken(base, mutate)
+
+
+def test_synonyms_load_case_folded_and_resolvable(valid_catalog_dict):
+    catalog = load_catalog_from_dict(
+        _with_synonyms(valid_catalog_dict, "orders", ["FACTURES", " bills "])
+    )
+    assert catalog.table("orders").synonyms == ("factures", "bills")
+    assert catalog.synonym("factures") == "orders"
+    assert catalog.synonym("BILLS") == "orders"
+    assert catalog.synonym("users") is None, "not every table is a synonym owner"
+    assert catalog.synonym("nope") is None
+
+
+def test_synonyms_default_to_empty(valid_catalog_dict):
+    catalog = load_catalog_from_dict(valid_catalog_dict)
+    assert catalog.table("orders").synonyms == ()
+    assert catalog.synonym("orders") is None, "own names are never synonyms"
+
+
+def test_synonyms_parse_from_yaml_text():
+    catalog = load_catalog_from_text(
+        "schema_version: 1\n"
+        "tables:\n"
+        "  orders:\n"
+        "    scope: tenant\n"
+        "    tenant_column: tenant_id\n"
+        "    columns: {id: {}, tenant_id: {}}\n"
+        "    synonyms: [factures, bills]\n"
+    )
+    assert catalog.synonym("factures") == "orders"
+
+
+def test_reflexive_synonym_is_a_load_error(valid_catalog_dict):
+    assert_invalid(
+        _with_synonyms(valid_catalog_dict, "orders", ["orders"]),
+        "lists itself as its own synonym",
+    )
+
+
+def test_table_name_collision_is_a_load_error(valid_catalog_dict):
+    assert_invalid(
+        _with_synonyms(valid_catalog_dict, "orders", ["users"]),
+        "collides with the declared table name",
+    )
+
+
+def test_duplicate_synonym_is_a_load_error(valid_catalog_dict):
+    assert_invalid(
+        _with_synonyms(valid_catalog_dict, "orders", ["x", "X"]),
+        "duplicate synonym",
+    )
+
+
+def test_shared_synonym_is_a_load_error(valid_catalog_dict):
+    def shared(d):
+        d["tables"]["orders"]["synonyms"] = ["invoice"]
+        d["tables"]["users"]["synonyms"] = ["INVOICE"]
+
+    assert_invalid(
+        broken(valid_catalog_dict, shared),
+        "is declared by tables",
+    )
+
+
+def test_a_set_of_synonyms_loads_deterministically(valid_catalog_dict):
+    """Dict-API callers may pass a set; the stored order must still be stable."""
+    first = load_catalog_from_dict(_with_synonyms(valid_catalog_dict, "orders", {"b", "a"}))
+    second = load_catalog_from_dict(_with_synonyms(valid_catalog_dict, "orders", {"a", "b"}))
+    assert first.table("orders").synonyms == second.table("orders").synonyms
+    assert first.table("orders").synonyms == ("a", "b")

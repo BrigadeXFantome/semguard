@@ -109,6 +109,9 @@ class ViolationCode(StrEnum):
     FORBIDDEN_JOIN = "FORBIDDEN_JOIN"
     CARTESIAN_JOIN = "CARTESIAN_JOIN"
     FORBIDDEN_FUNCTION = "FORBIDDEN_FUNCTION"
+    # Table synonyms (increment 11): two unaliased sources would collapse
+    # onto one physical table name after canonicalisation.
+    SYNONYM_COLLISION = "SYNONYM_COLLISION"
     # Approval flow (increment 8)
     APPROVAL_DENIED = "APPROVAL_DENIED"
     APPROVAL_EXPIRED = "APPROVAL_EXPIRED"
@@ -121,6 +124,7 @@ class RewriteKind(StrEnum):
     ADD_SOFT_DELETE_FILTER = "ADD_SOFT_DELETE_FILTER"
     ADD_LIMIT = "ADD_LIMIT"
     CAP_LIMIT = "CAP_LIMIT"
+    RENAME_TABLE = "RENAME_TABLE"
 
 
 # --------------------------------------------------------------------------- #

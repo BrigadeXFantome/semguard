@@ -222,3 +222,65 @@ def test_correlated_equi_side_points_at_outer_scope(parsed):
     assert edge.right_key == "o"
     assert edge.left_scope_path == "root/sq:1"
     assert edge.right_scope_path == "root"
+
+
+# --------------------------------------------------------------------------- #
+# Synonym resolution facts (increment 11)
+# --------------------------------------------------------------------------- #
+@pytest.fixture
+def syn_parsed(synonym_catalog):
+    def _parse(sql: str):
+        return parse_query(sql, "postgres", synonym_catalog)
+
+    return _parse
+
+
+def test_synonym_source_records_the_written_and_canonical_names(syn_parsed):
+    q = syn_parsed("SELECT factures.id FROM factures WHERE factures.tenant_id = 't1'")
+    (source,) = q.root.sources
+    assert source.kind == "catalog"
+    assert source.name == "orders"
+    assert source.requested_name == "factures"
+    assert source.key == "factures", "an unaliased source is keyed by its written name"
+
+
+def test_aliased_synonym_source_keeps_the_alias_as_key(syn_parsed):
+    q = syn_parsed("SELECT f.id FROM factures f WHERE f.tenant_id = 't1'")
+    (source,) = q.root.sources
+    assert source.key == "f"
+    assert source.requested_name == "factures"
+
+
+def test_canonical_source_has_no_requested_gap(syn_parsed):
+    q = syn_parsed("SELECT orders.id FROM orders WHERE orders.tenant_id = 't1'")
+    (source,) = q.root.sources
+    assert source.name == "orders"
+    assert source.requested_name is None
+
+
+def test_cte_source_is_never_a_synonym_fact(syn_parsed):
+    q = syn_parsed(
+        "WITH r AS (SELECT 1 AS one) SELECT factures.id FROM factures, r "
+        "WHERE factures.tenant_id = 't1' AND factures.deleted_at IS NULL"
+    )
+    by_key = {s.key: s for s in q.root.sources}
+    assert by_key["r"].kind == "cte"
+    assert by_key["r"].requested_name is None
+    assert by_key["factures"].requested_name == "factures"
+
+
+def test_tables_read_reports_canonical_names_only(syn_parsed):
+    q = syn_parsed(
+        "SELECT factures.id FROM factures WHERE factures.tenant_id = 't1' "
+        "AND factures.deleted_at IS NULL"
+    )
+    assert q.tables_read() == {"orders"}
+
+
+def test_synonym_column_lineage_points_at_the_canonical_table(syn_parsed):
+    q = syn_parsed(
+        "SELECT factures.status FROM factures WHERE factures.tenant_id = 't1' "
+        "AND factures.deleted_at IS NULL"
+    )
+    (use,) = [u for u in q.root.columns if u.written == "factures.status"]
+    assert use.catalog_columns == (CatalogColumn("orders", "status"),)

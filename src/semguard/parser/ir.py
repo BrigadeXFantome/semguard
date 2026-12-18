@@ -63,6 +63,16 @@ class Source:
     source came from (exp.Table or exp.Subquery), for inspection only.
     ``recursive_anchor`` is set only for the self-reference of a recursive
     CTE: lineage then follows the anchor branch's outputs.
+
+    ``requested_name`` (increment 11) is set when the actor wrote a declared
+    SYNONYM instead of the canonical table name: ``name`` then holds the
+    canonical name (every rule downstream analyses the canonical table),
+    while ``requested_name`` records what the SQL text says - the synonym
+    rule turns that gap into a deterministic RenameTable intent, and the
+    rewriter substitutes the canonical name everywhere the synonym was
+    written (table reference and name-qualifications). ``None`` whenever
+    the written name is already canonical (or the source is not a catalog
+    table), so a plain query shows no gap at all.
     """
 
     key: str
@@ -73,6 +83,7 @@ class Source:
     scope_path: str | None  # for cte/derived: path of the sub-scope
     recursive_anchor_path: str | None
     node: exp.Expression
+    requested_name: str | None = None  # set only when a synonym was written
 
 
 @dataclass(frozen=True, eq=False)

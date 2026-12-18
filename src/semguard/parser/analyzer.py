@@ -727,32 +727,46 @@ class _Analyzer:
                 m.path,
             )
         assert isinstance(node, exp.Table)
-        name = _norm(node.this)
+        requested = _norm(node.this)
+        name = requested
         # Quoted identifiers are case-sensitive: "Users" can never match the
         # lowercase catalog; only an all-lowercase quoted name can.
         if node.this.quoted:
             table_def = self.catalog.tables.get(name)
         else:
             table_def = self.catalog.table(name)
+        if table_def is None:
+            # Synonym resolution (increment 11) mirrors the table-name rule
+            # exactly: a quoted reference is case-sensitive, so only an
+            # all-lowercase quoted synonym can match; anything else stays
+            # unknown (fail-closed, same verdict as an unknown table name).
+            canonical = (
+                self.catalog.synonym(requested)
+                if not node.this.quoted or requested == requested.lower()
+                else None
+            )
+            if canonical is not None:
+                table_def = self.catalog.table(canonical)
+                name = canonical
         cte_ctx = self._enclosing_cte_context(m)
-        if cte_ctx is not None and name == cte_ctx.own_name and not cte_ctx.recursive:
+        if cte_ctx is not None and requested == cte_ctx.own_name and not cte_ctx.recursive:
             raise self._fail(
                 ViolationCode.UNKNOWN_TABLE,
-                f"CTE {name!r} references itself but is not declared WITH RECURSIVE",
+                f"CTE {requested!r} references itself but is not declared WITH RECURSIVE",
                 "add the RECURSIVE keyword, or rename the CTE or the table",
                 m.path,
             )
-        if cte_ctx is not None and name in cte_ctx.later_names:
+        if cte_ctx is not None and requested in cte_ctx.later_names:
             raise self._fail(
                 ViolationCode.UNKNOWN_TABLE,
-                f"CTE {name!r} is referenced before its definition",
+                f"CTE {requested!r} is referenced before its definition",
                 "move the CTE definition before its first use",
                 m.path,
             )
         if table_def is None:
             raise self._fail(
                 ViolationCode.UNKNOWN_TABLE,
-                f"table {name!r} is not declared in the catalog",
+                f"table {requested!r} is not declared in the catalog",
                 "declare the table or fix its name (bare, unquoted, lowercase)",
                 m.path,
             )
@@ -765,6 +779,7 @@ class _Analyzer:
             scope_path=None,
             recursive_anchor_path=None,
             node=node,
+            requested_name=requested if name != requested else None,
         )
 
     def _is_anchor_self_reference(self, m: _MScope, target_node: _MScope) -> bool:

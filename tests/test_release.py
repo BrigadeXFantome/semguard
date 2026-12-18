@@ -1,4 +1,4 @@
-"""Increment 10 - release: the example and the tag are tested.
+"""Increment 11 - release: the example and the tag are tested.
 
 The end-to-end demo is part of the shipped surface: it must run clean
 from a plain interpreter and print every verdict, every time. The tag
@@ -35,6 +35,8 @@ def test_end_to_end_example_runs_clean_and_prints_every_verdict() -> None:
         "bypass_tenant",
         "8. REJECT",
         "OFFSET_TOO_DEEP",
+        "9. REWRITE",
+        "RENAME_TABLE",
         "0 unexpected",
     ):
         assert marker in result.stdout, marker

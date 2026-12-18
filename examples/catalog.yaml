@@ -30,6 +30,7 @@ tables:
     scope: tenant
     tenant_column: tenant_id
     soft_delete_column: deleted_at
+    synonyms: [factures]     # one table, several names: a deterministic mapping
     columns:
       id:
       tenant_id:

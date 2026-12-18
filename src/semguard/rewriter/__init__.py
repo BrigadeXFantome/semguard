@@ -8,11 +8,15 @@ Contract (fail-closed, idempotent by construction):
   transforms only its private tree;
 - every intent is validated against that re-parse before application
   (known class, resolvable scope path, matching catalog source, declared
-  convention column, sane limit): anything else raises ``RewriteError``
-  and the engine (increment 6) folds it into a REJECT - a query whose
-  safety intent cannot be applied must not run unrewritten;
+  convention column, sane limit, matching synonym gap): anything else
+  raises ``RewriteError`` and the engine (increment 6) folds it into a
+  REJECT - a query whose safety intent cannot be applied must not run
+  unrewritten;
 - injections are strictly restrictive (top-level AND conjuncts, LIMIT
   narrowed to policy), so the rewritten query can only return fewer rows;
+  the one non-filter rewrite, a synonym canonicalisation (increment 11),
+  substitutes a name the catalog itself declares equal - and runs BEFORE
+  the injections so the injected conjuncts are canonical from the start;
 - before any intent is applied, a parenthesised wrapper's LIMIT/OFFSET
   are transplanted onto the unwrapped statement (increment 10): the
   output is generated from that node, and the clauses the rules verified
@@ -40,6 +44,7 @@ from semguard.parser import ParsedQuery, parse_query
 from semguard.parser.errors import ParseFailure
 from semguard.rewriter._inject import inject_where
 from semguard.rewriter._limits import apply_limit
+from semguard.rewriter._rename import apply_rename
 from semguard.rewriter.errors import RewriteError
 from semguard.rewriter.models import AppliedChange, RewriteResult
 from semguard.rules.models import (
@@ -47,6 +52,7 @@ from semguard.rules.models import (
     AddSoftDeleteFilter,
     AddTenantFilter,
     CapLimit,
+    RenameTable,
     RewriteIntent,
 )
 
@@ -55,6 +61,7 @@ __all__ = ["AppliedChange", "RewriteError", "RewriteResult", "rewrite"]
 _KNOWN: tuple[type[RewriteIntent], ...] = (
     AddTenantFilter,
     AddSoftDeleteFilter,
+    RenameTable,
     AddLimit,
     CapLimit,
 )
@@ -93,7 +100,10 @@ def rewrite(parsed: ParsedQuery, intents: Sequence[RewriteIntent]) -> RewriteRes
 
     applied: list[AppliedChange] = []
     for intent in ordered:
-        if isinstance(intent, (AddTenantFilter, AddSoftDeleteFilter)):
+        if isinstance(intent, RenameTable):
+            table_before, table_after = apply_rename(private, intent)
+            applied.append(AppliedChange(intent, table_before, table_after))
+        elif isinstance(intent, (AddTenantFilter, AddSoftDeleteFilter)):
             applied.append(AppliedChange(intent, None, inject_where(private, intent)))
         elif isinstance(intent, (AddLimit, CapLimit)):
             before, after = apply_limit(private.statement, intent, private.dialect)
@@ -172,10 +182,14 @@ def _canonical_order(intents: Sequence[RewriteIntent]) -> list[RewriteIntent]:
     """Deduplicate, then sort so the output is reproducible regardless of
     the caller's ordering.
 
-    WHERE conjuncts come first, grouped by scope, then source, with the
-    tenant filter before the soft-delete filter of the same source
-    (isolation weight reads first). LIMIT intents come last: they attach
-    to the outermost node, not to a scope.
+    Table renames come first: an injected conjunct must qualify with the
+    canonical name from the moment it exists, because the rename walks
+    the parsed facts - a conjunct injected before the rename would keep
+    the synonym qualifier and produce SQL that no longer parses. WHERE
+    conjuncts follow, grouped by scope, then source, with the tenant
+    filter before the soft-delete filter of the same source (isolation
+    weight reads first). LIMIT intents come last: they attach to the
+    outermost node, not to a scope.
     """
     unique: list[RewriteIntent] = []
     seen: set[RewriteIntent] = set()
@@ -187,6 +201,8 @@ def _canonical_order(intents: Sequence[RewriteIntent]) -> list[RewriteIntent]:
     def sort_key(intent: RewriteIntent) -> tuple[str, str, int, str, str]:
         if isinstance(intent, (AddLimit, CapLimit)):
             return ("1", "", 0, "", intent.rule_id)
+        if isinstance(intent, RenameTable):
+            return ("0", intent.scope_path, -1, intent.source_key, intent.rule_id)
         if isinstance(intent, AddTenantFilter):
             return ("0", intent.scope_path, 0, intent.source_key, intent.column)
         if isinstance(intent, AddSoftDeleteFilter):
