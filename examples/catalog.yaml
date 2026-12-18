@@ -7,6 +7,7 @@ revision: "2026-12-14"   # quoted on purpose: an unquoted date is not a string
 limits:
   default_limit: 100     # added when the agent forgets a LIMIT
   max_limit: 1000        # explicit larger LIMITs are capped
+  max_offset: 10000      # deeper literal OFFSETs are refused (never capped)
 
 tables:
   users:

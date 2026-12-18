@@ -147,6 +147,12 @@ class JoinDef(_Strict):
 class LimitPolicy(_Strict):
     default_limit: int = Field(default=100, ge=1)  # added when the query has no LIMIT
     max_limit: int = Field(default=1000, ge=1)  # explicit larger LIMITs are capped
+    # Deepest literal OFFSET any scope may carry (increment 10). An OFFSET
+    # positions the result window instead of bounding it, so a deeper one is
+    # refused, never capped: capping would move the window and change which
+    # rows the actor receives, and semguard only ever rewrites restrictively.
+    # 0 means every OFFSET beyond the identity (OFFSET 0) is refused.
+    max_offset: int = Field(default=10_000, ge=0)
 
     @model_validator(mode="after")
     def _default_within_max(self) -> Self:

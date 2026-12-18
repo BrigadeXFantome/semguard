@@ -3,7 +3,7 @@
 Deterministic validation layer between AI agents and their executors (SQL first).
 Verdicts: `ALLOW`, `REWRITE`, `CLARIFY`, `APPROVAL_REQUIRED`, `REJECT` (fail-closed).
 
-## Status: V0.1 complete (tag v0.1.0)
+## Status: V0.2 in progress (tag v0.2.0)
 
 | Increment | Content | State |
 |---|---|---|
@@ -16,9 +16,10 @@ Verdicts: `ALLOW`, `REWRITE`, `CLARIFY`, `APPROVAL_REQUIRED`, `REJECT` (fail-clo
 | 7 | Ambiguity rules (CLARIFY): `R-AMB-001` column readings, `R-CART-001` cartesian-with-declared-join, worst-case lineage | done |
 | 8 | Approval flow: signed `approval_token` + expiry on the pending action, `evaluate_approval` resume gate, approver identity in the trace | done |
 | 9 | V0.1 close-out: end-to-end usage example (tested by the release suite), public API at the package top level, approval red-team hardening (canonical-epoch tokens) + 19 out-of-tree probes, tag v0.1.0 | done |
+| 10 | OFFSET guard `R-OFFSET-001` (per-scope deep-window check, `max_offset` policy, additive wrapper shapes fail-closed, wrapper-clause transplant in the rewriter), tag v0.2.0 | done |
 
 Foundation verified (Python 3.12, pydantic 2.14, PyYAML 6.0.5, sqlglot 30.41,
-pytest 9.2): 560 tests green, `ruff check .` clean, `mypy src` (strict) clean.
+pytest 9.2): 646 tests green, `ruff check .` clean, `mypy src` (strict) clean.
 Rule red-team: 13/13 independent probes blocked or rewritable, 0 fail-open;
 parser red-team regression: 26/26 still fail-closed; rewriter red-team:
 36/36 independent probes converge (loop clean, idempotent, injection-safe
@@ -41,6 +42,16 @@ anonymous-identity splices - plus the by-design freezes: role drift, privilege
 grants, fresh executing request ids, world widening, denial amnesia and
 re-encoded-but-equivalent payloads all resume, and every refusal audits its
 approver with no INTERNAL_ERROR leaking out of the flow.
+Offset red-team (increment 10, out of tree): 22 independent probes, 0
+fail-open - deep literals at the root, on wrappers, in derived tables, CTEs,
+subqueries and UNION branches refused with the policy spelled out; dynamic
+shapes (parameter, expression, unary sign, float, string, comma-form duckdb)
+refused as unverifiable; additive wrapper depths refused at parse; standard
+ROWS spelling and TABLE statements normalise into the same verified facts;
+rewritten wrapper-offset SQL is byte-stable on re-evaluation; and the two
+documented freezes are frozen in the suite: per-scope multi-hop stacking (each
+hop individually verified) and keyset pagination (a WHERE filter, not an
+OFFSET - undetectable by a syntactic guard).
 
 ## Dev setup
 
@@ -461,8 +472,73 @@ python examples/end_to_end.py   # five-verdict walkthrough on a frozen clock
   semantics). Harness (4): resume outcomes are always ALLOW or REJECT,
   every refusal audits its approver and original request, nothing refused
   is executable, and no INTERNAL_ERROR leaks out of the flow.
-- **Known limits (V0.1, deliberate, for V0.2+)**: OFFSET is unguarded; a
-  single-target table synonym is a REWRITE candidate, not a question;
-  `GuardPolicy` has one switch (cost/shape/role triggers later); the guard
-  stores nothing, so replay counting, first-use invalidation and denial
-  persistence are host-executor duties.
+- **Known limits (V0.1, deliberate, for V0.2+)**: OFFSET is unguarded (closed
+  in increment 10); a single-target table synonym is a REWRITE candidate,
+  not a question; `GuardPolicy` has one switch (cost/shape/role triggers
+  later); the guard stores nothing, so replay counting, first-use
+  invalidation and denial persistence are host-executor duties.
+
+## Decisions log (V0.2, increment 10 — the OFFSET guard, tag v0.2.0)
+
+- **An OFFSET positions, a LIMIT bounds — so the rule checks every scope.**
+  `LIMIT 100 OFFSET 500000` reads a window half a million rows deep, and the
+  V0.1 guard saw none of it: `R-LIMIT-001` guards the outermost scope only
+  because an inner LIMIT merely bounds a branch. An inner OFFSET does not
+  bound anything - `FROM (SELECT ... OFFSET ...) d` positions the client's
+  window exactly like an outermost one. `R-OFFSET-001` therefore records and
+  checks the OFFSET fact on EVERY scope (root, CTE bodies, derived tables,
+  subqueries, UNION branches), literal against the new
+  `limits.max_offset` policy (default 10000, `ge=0`, additive - existing
+  catalogs load unchanged), dynamic against nothing at all.
+- **Too deep is refused, never capped.** Capping would move the window and
+  change which rows the actor receives; semguard only ever rewrites
+  restrictively, so `OFFSET_TOO_DEEP` is a REJECT with the policy bound in
+  the hint, and `OFFSET_UNVERIFIABLE` (parameter, expression, sign, float,
+  string) is a REJECT for the same reason as `LIMIT_UNVERIFIABLE`: a bound
+  the guard cannot read is no bound. `OFFSET 0` is the identity and always
+  passes, even under `max_offset: 0`. Both violations are MEDIUM risk; the
+  rule is REJECT-only by design, no rewrite intent exists for it.
+- **Additive wrapper depths are refused at parse time.** `(SELECT ... OFFSET
+  8) OFFSET 7` places the client window at depth 15, and `((SELECT ...)
+  OFFSET 3) OFFSET 7` at depth 10 - the single-root-offset model cannot
+  express either, so the parser refuses both shapes (`UNSUPPORTED_STATEMENT`,
+  hint: send the OFFSET once, on the outermost query) instead of silently
+  modelling less than the input carries. The mirror for LIMIT is NOT needed:
+  stacked wrapper LIMITs intersect (the effective one is never deeper than
+  the adopted one), so first-wins adoption stays safe - the increment-3
+  freeze, now with the reasoning written down.
+- **The rewriter transplants wrapper clauses before generating.** Generation
+  runs from the UNWRAPPED statement (redundant parentheses are canonicalised
+  away), but a parenthesised wrapper carries the outermost clauses itself:
+  ``(SELECT ...) LIMIT 500 OFFSET 7`` attaches them to the Subquery. Without
+  the new `_normalise_wrapper` step, ANY rewrite - a tenant filter, a
+  default LIMIT - silently dropped those clauses from the output. The
+  verification loop caught the loss, but as an INTERNAL_ERROR-shaped refusal
+  of a legitimate query (a WHERE-only rewrite of ``(SELECT ...) LIMIT 500``
+  used to lose its LIMIT). The transplant moves the exact nodes the parser
+  adopted (the ones the rules verified) onto the generated node; it is
+  window-exact because LIMIT and OFFSET commute on a single SELECT. Multiple
+  wrapper OFFSETs cannot reach the rewriter (the parser refuses them), and a
+  second one raises RewriteError anyway - fail-closed even as a forged call.
+- **Two latent pre-increment-10 bugs closed as a side effect.** First, the
+  wrapper OFFSET was entirely invisible: nothing analysed it, so
+  ``(SELECT ...) OFFSET 7`` passed unguarded (and its offset would have been
+  dropped by any rewrite). Second, wrapper LIMIT adoption only ran for
+  SELECT roots: ``(SELECT ... UNION SELECT ...) LIMIT 3`` reported no root
+  limit, so the rules fired a default-limit AddLimit of 100 - a widening
+  rewrite (3 -> 100) that the verification loop masked as INTERNAL_ERROR.
+  Both are now frozen by parser and rewriter regression tests.
+- **Fold order untouched.** An OFFSET violation is an ordinary violation:
+  it masks a clarification and an approval reason (a deep window is never a
+  question or a signature), it never blocks small verified offsets, and
+  `OFFSET_TOO_DEEP` in the trace attributes to `R-OFFSET-001` like any other
+  rule. The e2e demo gains step 8 (deep pagination refused with the policy
+  spelled out) and the release suite freezes it.
+- **Known limits (V0.2, deliberate)**: OFFSETs on several scopes compose
+  additively, so a query may stack up to one `max_offset`-deep hop per scope
+  (each individually verified) - bounding the SUM of hops along a derived
+  chain needs path-accounting in the parser and is a V0.2+ candidate, same
+  family as window-end policies (`offset + limit <= cap`); keyset pagination
+  (`WHERE id > x`) positions windows without any OFFSET and is
+  indistinguishable from legitimate filtering by a syntactic guard - volume
+  and anomaly detection are host-executor duties, not the guard's.

@@ -1,8 +1,8 @@
-"""Increment 9 - release close-out: the example and the tag are tested.
+"""Increment 10 - release: the example and the tag are tested.
 
 The end-to-end demo is part of the shipped surface: it must run clean
 from a plain interpreter and print every verdict, every time. The tag
-(v0.1.0) must agree between pyproject and the package.
+(v0.2.0) must agree between pyproject and the package.
 """
 
 import subprocess
@@ -33,12 +33,14 @@ def test_end_to_end_example_runs_clean_and_prints_every_verdict() -> None:
         "5. APPROVAL_REQUIRED",
         "APPROVAL_DENIED",
         "bypass_tenant",
+        "8. REJECT",
+        "OFFSET_TOO_DEEP",
         "0 unexpected",
     ):
         assert marker in result.stdout, marker
 
 
-def test_release_is_tagged_v010() -> None:
+def test_release_is_tagged_v020() -> None:
     with (REPO / "pyproject.toml").open("rb") as handle:
         project = tomllib.load(handle)["project"]
-    assert project["version"] == semguard.__version__ == "0.1.0"
+    assert project["version"] == semguard.__version__ == "0.2.0"

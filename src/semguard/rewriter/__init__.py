@@ -13,6 +13,10 @@ Contract (fail-closed, idempotent by construction):
   safety intent cannot be applied must not run unrewritten;
 - injections are strictly restrictive (top-level AND conjuncts, LIMIT
   narrowed to policy), so the rewritten query can only return fewer rows;
+- before any intent is applied, a parenthesised wrapper's LIMIT/OFFSET
+  are transplanted onto the unwrapped statement (increment 10): the
+  output is generated from that node, and the clauses the rules verified
+  must survive the canonicalisation - the transplant is window-exact;
 - every applied intent comes back as an ``AppliedChange`` carrying the exact
   SQL fragments the generator produced (``before`` / ``after``) - the audit
   truth of what entered the query, never re-synthesised afterwards;
@@ -29,6 +33,8 @@ violations and no intents. Every rewriter test runs exactly that loop.
 from __future__ import annotations
 
 from collections.abc import Sequence
+
+from sqlglot import exp
 
 from semguard.parser import ParsedQuery, parse_query
 from semguard.parser.errors import ParseFailure
@@ -83,6 +89,7 @@ def rewrite(parsed: ParsedQuery, intents: Sequence[RewriteIntent]) -> RewriteRes
             "this is a semguard bug; please report it",
             exc.location,
         ) from exc
+    _normalise_wrapper(private)
 
     applied: list[AppliedChange] = []
     for intent in ordered:
@@ -102,6 +109,63 @@ def rewrite(parsed: ParsedQuery, intents: Sequence[RewriteIntent]) -> RewriteRes
         sql=private.statement.sql(dialect=private.dialect),
         applied=tuple(applied),
     )
+
+
+def _normalise_wrapper(private: ParsedQuery) -> None:
+    """Hand the wrapper-carried LIMIT/OFFSET to the node that is generated.
+
+    The rewriter generates SQL from the unwrapped statement (redundant
+    parentheses are canonicalised away), but a parenthesised wrapper can
+    carry the outermost clauses itself - ``(SELECT ...) LIMIT 3 OFFSET 7``
+    attaches them to the Subquery, not to the inner SELECT. Without this
+    normalisation any rewrite would silently drop those clauses from the
+    output: the verification loop would catch the loss, but only as an
+    INTERNAL_ERROR-shaped refusal of a legitimate query.
+
+    The transplant is exact: on a single SELECT, LIMIT and OFFSET commute
+    (OFFSET skips first, LIMIT bounds the count), so the generated window
+    equals the input's. It moves the FIRST clause seen on the wrapper chain
+    - the exact value the parser adopted as the root bound, i.e. the one
+    the rules verified. A root clause of its own always wins (the wrapper's
+    is discarded, mirroring the parser's adoption); deeper wrapper LIMITs
+    stay invisible, the increment-3 first-wins freeze. Multiple wrapper
+    OFFSETs are refused outright: the parser rejects that shape upstream
+    (additive depth), so reaching one here is a forged call, fail-closed.
+    """
+    envelope = private.envelope
+    root = private.statement
+    if envelope is None or envelope is root:
+        return
+    limit: exp.Limit | None = None
+    offset: exp.Offset | None = None
+    node: exp.Expression = envelope
+    while isinstance(node, (exp.Paren, exp.Subquery)):
+        if isinstance(node, exp.Subquery):
+            candidate_limit = node.args.get("limit")
+            candidate_offset = node.args.get("offset")
+            if isinstance(candidate_limit, exp.Limit) and limit is None:
+                limit = candidate_limit
+            if isinstance(candidate_offset, exp.Offset):
+                if offset is not None:
+                    raise RewriteError(
+                        "the parenthesised wrapper carries more than one OFFSET, "
+                        "a shape the parser refuses",
+                        "this is a semguard bug; please report it",
+                        "root",
+                    )
+                offset = candidate_offset
+        inner = node.this
+        if not isinstance(inner, exp.Expression):  # pragma: no cover - parser invariant
+            raise RewriteError(
+                "the wrapper chain ends on a non-expression",
+                "this is a semguard bug; please report it",
+                "root",
+            )
+        node = inner
+    if limit is not None and root.args.get("limit") is None:
+        root.set("limit", limit)
+    if offset is not None and root.args.get("offset") is None:
+        root.set("offset", offset)
 
 
 def _canonical_order(intents: Sequence[RewriteIntent]) -> list[RewriteIntent]:

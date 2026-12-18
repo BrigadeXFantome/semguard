@@ -11,7 +11,16 @@ is fully deterministic for reproducible audits.
 
 from semguard.contracts import ActorContext, RuleViolation
 from semguard.parser import ParsedQuery
-from semguard.rules import ambiguity, functions, joins, limits, sensitivity, softdelete, tenant
+from semguard.rules import (
+    ambiguity,
+    functions,
+    joins,
+    limits,
+    offset,
+    sensitivity,
+    softdelete,
+    tenant,
+)
 from semguard.rules.models import (
     AddLimit,
     AddSoftDeleteFilter,
@@ -47,6 +56,7 @@ _CHECKERS = (
     joins.check,
     functions.check,
     limits.check,
+    offset.check,
     ambiguity.check,
 )
 

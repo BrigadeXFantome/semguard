@@ -206,6 +206,34 @@ def test_limits_must_be_positive(valid_catalog_dict, limit):
         )
 
 
+def test_max_offset_defaults_to_ten_thousand(valid_catalog_dict):
+    # additive policy field: pre-increment-10 catalogs load unchanged
+    catalog = load_catalog_from_dict(valid_catalog_dict)
+    assert catalog.limits.max_offset == 10_000
+
+
+def test_max_offset_is_loaded_from_the_dict(valid_catalog_dict):
+    catalog = load_catalog_from_dict(
+        broken(valid_catalog_dict, lambda d: d.update(limits={"max_offset": 500}))
+    )
+    assert catalog.limits.max_offset == 500
+
+
+@pytest.mark.parametrize("value", [-1, -100])
+def test_max_offset_must_not_be_negative(valid_catalog_dict, value):
+    assert_invalid(
+        broken(valid_catalog_dict, lambda d: d.update(limits={"max_offset": value})),
+        "greater than or equal to 0",
+    )
+
+
+def test_max_offset_zero_is_a_valid_strict_policy(valid_catalog_dict):
+    catalog = load_catalog_from_dict(
+        broken(valid_catalog_dict, lambda d: d.update(limits={"max_offset": 0}))
+    )
+    assert catalog.limits.max_offset == 0
+
+
 # --------------------------------------------------------------------------- #
 # Joins
 # --------------------------------------------------------------------------- #

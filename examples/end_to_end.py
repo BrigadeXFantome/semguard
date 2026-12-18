@@ -1,4 +1,4 @@
-"""semguard v0.1.0 end-to-end walkthrough: every verdict, one script.
+"""semguard v0.2.0 end-to-end walkthrough: every verdict, one script.
 
 Run from a checkout with the package installed (``pip install -e .``)::
 
@@ -6,10 +6,12 @@ Run from a checkout with the package installed (``pip install -e .``)::
 
 The demo walks the shop catalog (``examples/catalog.yaml``) through all
 five verdicts, then follows the approval flow to a human denial and a
-human-approved execution. The guard never reads a wall clock: mint,
-decision and resume all run on the explicit times below, so the
-transcript is deterministic. The release suite executes this script as a
-subprocess and checks it exits clean - a doc that cannot rot.
+human-approved execution, then shows the increment-10 pagination guard:
+a window half a million rows deep is refused with the policy spelled
+out. The guard never reads a wall clock: mint, decision and resume all
+run on the explicit times below, so the transcript is deterministic.
+The release suite executes this script as a subprocess and checks it
+exits clean - a doc that cannot rot.
 """
 
 from datetime import UTC, datetime
@@ -185,10 +187,22 @@ def main() -> None:
         and v7.trace.approved_request_id == "demo-5",
     )
 
+    # 8 - REJECT: deep pagination is a bound, not a question ---------------------
+    sql8 = "SELECT id FROM orders LIMIT 100 OFFSET 500000"
+    v8 = evaluate(ProposedQuery(sql=sql8, actor=ANALYST, request_id="demo-8"), catalog)
+    show("8. REJECT - deep pagination beyond the max_offset policy", sql8, ANALYST, v8)
+    record(
+        "deep window refused with the policy spelled out",
+        v8.status is VerdictStatus.REJECT
+        and v8.violations[0].code.value == "OFFSET_TOO_DEEP"
+        and "10000" in v8.violations[0].hint
+        and not v8.executable,
+    )
+
     # The one invariant an executor can rely on, demonstrated live ---------------
     record(
         "invariant: sql is set iff the verdict is executable",
-        all(v.executable == (v.sql is not None) for v in (v1, v2, v3, v4, v5, v6, v7)),
+        all(v.executable == (v.sql is not None) for v in (v1, v2, v3, v4, v5, v6, v7, v8)),
     )
 
     unexpected = [name for name, ok in checks if not ok]

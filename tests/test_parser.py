@@ -5,8 +5,12 @@ predicates), never verdicts: verdicts belong to the engine (increment 6).
 All queries run against the example catalog unless stated otherwise.
 """
 
+import pytest
+
 from semguard.catalog import SemanticCatalog
+from semguard.contracts import ViolationCode
 from semguard.parser import CatalogColumn, parse_query
+from semguard.parser.errors import ParseFailure
 
 D = "postgres"
 
@@ -445,6 +449,96 @@ def test_paren_wrapper_limit_is_adopted_by_root(catalog):
 def test_double_paren_wrapper(catalog):
     q = parse("((SELECT id FROM orders))", catalog)
     assert lineage(q) == {"orders.id"}
+
+
+# --------------------------------------------------------------------------- #
+# OFFSET facts (increment 10)
+# --------------------------------------------------------------------------- #
+def test_offset_info_literal_and_dynamic(catalog):
+    q = parse("SELECT id FROM orders LIMIT 10 OFFSET 25", catalog)
+    assert (q.root.offset.literal, q.root.offset.dynamic) == (25, False)
+    q2 = parse("SELECT id FROM orders OFFSET ?", catalog)
+    assert (q2.root.offset.literal, q2.root.offset.dynamic) == (None, True)
+    q3 = parse("SELECT id FROM orders LIMIT 5 OFFSET 1+1", catalog)
+    assert (q3.root.offset.literal, q3.root.offset.dynamic) == (None, True)
+
+
+def test_no_offset_is_none(catalog):
+    q = parse("SELECT id FROM orders LIMIT 10", catalog)
+    assert q.root.offset is None
+
+
+def test_paren_wrapper_offset_is_adopted_by_root(catalog):
+    q = parse("(SELECT id FROM orders) OFFSET 7", catalog)
+    assert (q.root.offset.literal, q.root.offset.dynamic) == (7, False)
+    assert q.envelope is not None  # the rewriter needs the carrying node
+
+
+def test_double_paren_wrapper_offset_is_adopted(catalog):
+    q = parse("((SELECT id FROM orders)) OFFSET 7", catalog)
+    assert q.root.offset is not None and q.root.offset.literal == 7
+
+
+def test_wrapper_limit_and_offset_both_adopted(catalog):
+    q = parse("(SELECT id FROM orders) LIMIT 3 OFFSET 7", catalog)
+    assert q.root.limit is not None and q.root.limit.literal == 3
+    assert q.root.offset is not None and q.root.offset.literal == 7
+
+
+def test_setop_wrapper_limit_is_adopted_by_root(catalog):
+    # pre-increment-10 latent bug: the fallback only ran for SELECT roots,
+    # so a wrapper LIMIT over a UNION was invisible to the rules
+    q = parse("(SELECT id FROM orders UNION SELECT id FROM orders) LIMIT 3", catalog)
+    assert q.root.limit is not None and q.root.limit.literal == 3
+
+
+def test_setop_wrapper_offset_is_adopted_by_root(catalog):
+    q = parse("(SELECT id FROM orders UNION SELECT id FROM orders) OFFSET 9", catalog)
+    assert q.root.offset is not None and q.root.offset.literal == 9
+
+
+def test_setop_own_offset_is_on_the_root_scope(catalog):
+    q = parse(
+        "SELECT id FROM orders UNION SELECT id FROM orders LIMIT 5 OFFSET 40", catalog
+    )
+    assert q.root.offset is not None and q.root.offset.literal == 40
+
+
+def test_inner_scopes_record_their_own_offset(catalog):
+    q = parse(
+        "SELECT id FROM (SELECT id FROM users LIMIT 4 OFFSET 8) d LIMIT 2 OFFSET 3", catalog
+    )
+    assert q.root.offset is not None and q.root.offset.literal == 3
+    inner = q.scope("root/dt:1")
+    assert inner.offset is not None and inner.offset.literal == 8
+
+
+def test_envelope_is_none_without_a_wrapper(catalog):
+    q = parse("SELECT id FROM orders LIMIT 10 OFFSET 5", catalog)
+    assert q.envelope is None
+
+
+def test_wrapper_plus_inner_offset_is_refused(catalog):
+    # additive depths: the single-root-offset model cannot express them
+    with pytest.raises(ParseFailure) as exc:
+        parse("(SELECT id FROM orders OFFSET 8) OFFSET 7", catalog)
+    assert exc.value.code is ViolationCode.UNSUPPORTED_STATEMENT
+    assert "outermost" in exc.value.hint
+
+
+def test_two_wrapper_offsets_are_refused(catalog):
+    with pytest.raises(ParseFailure) as exc:
+        parse("((SELECT id FROM orders) OFFSET 3) OFFSET 7", catalog)
+    assert exc.value.code is ViolationCode.UNSUPPORTED_STATEMENT
+    assert "more than one parenthesised level" in exc.value.message
+
+
+def test_wrapper_offset_over_setop_with_own_offset_is_refused(catalog):
+    with pytest.raises(ParseFailure) as exc:
+        parse(
+            "(SELECT id FROM orders UNION SELECT id FROM orders OFFSET 8) OFFSET 9", catalog
+        )
+    assert exc.value.code is ViolationCode.UNSUPPORTED_STATEMENT
 
 
 def test_all_dialects_parse(catalog):

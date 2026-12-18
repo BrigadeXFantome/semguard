@@ -279,6 +279,12 @@ class ScopeNode:
     equi_predicates: tuple[EquiJoinPredicate, ...]
     outputs: tuple[OutputColumn, ...]
     limit: LimitInfo | None
+    # The scope's own OFFSET bound (same literal-or-dynamic shape as the
+    # LIMIT; the parser folds a parenthesised wrapper's OFFSET into the
+    # root scope). Unlike a LIMIT, an inner OFFSET does not bound a
+    # branch - it positions the client's window - so rules check every
+    # scope's offset, not only the root's (increment 10).
+    offset: LimitInfo | None
     node: exp.Expression
     predicates: tuple[PredicateFact, ...] = ()
     functions: tuple[FunctionUse, ...] = ()
@@ -295,6 +301,13 @@ class ParsedQuery:
     catalog: SemanticCatalog
     statement: exp.Expression  # sqlglot tree, shared with analysis
     root: ScopeNode
+    # The raw statement BEFORE the parenthesised-wrapper unwrap, None when
+    # there was no wrapper at all. The unwrapped ``statement`` is what
+    # scopes, rules and generation see; ``envelope`` exists so the rewriter
+    # can find the wrapper-carried OFFSET node before the wrapper is
+    # dropped from the generated SQL (it re-attaches that OFFSET to the
+    # unwrapped root, preserving the exact result window).
+    envelope: exp.Expression | None = None
 
     # ------------------------------------------------------------------ #
     # Convenience lookups for rules and tests

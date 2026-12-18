@@ -163,6 +163,21 @@ def _limit_info(limit: exp.Limit | None) -> LimitInfo | None:
     return LimitInfo(literal=None, dynamic=True)
 
 
+def _offset_info(offset: exp.Offset | None) -> LimitInfo | None:
+    """Same literal-or-dynamic read as ``_limit_info``, for the OFFSET clause.
+
+    ``LimitInfo`` is reused: the two clauses carry the same bound shape. A
+    non-literal OFFSET (parameter, expression, sign) is dynamic - it is
+    never assumed to be small.
+    """
+    if offset is None:
+        return None
+    value = offset.args.get("expression")
+    if isinstance(value, exp.Literal) and not value.args.get("is_string") and value.is_int:
+        return LimitInfo(literal=int(value.this), dynamic=False)
+    return LimitInfo(literal=None, dynamic=True)
+
+
 def _source_detail(source: Source) -> str:
     """Human provenance of a candidate source, for clarification labels."""
     if source.kind == "catalog" and source.name is not None:
@@ -196,6 +211,7 @@ class _MScope:
         self.equi: list[EquiJoinPredicate] = []
         self.outputs: list[OutputColumn] = []
         self.limit: LimitInfo | None = None
+        self.offset: LimitInfo | None = None
         self.use_by_node: dict[int, ColumnUse] = {}
         self.eq_candidates: list[tuple[exp.EQ, str]] = []
         self.predicates: list[PredicateFact] = []
@@ -226,13 +242,16 @@ class _Analyzer:
         self._nodes: dict[Scope, _MScope] = {}
         self._by_path: dict[str, _MScope] = {}
         self._wrapper_limit: exp.Limit | None = None
+        self._wrapper_offset: exp.Offset | None = None
 
     # ------------------------------------------------------------------ #
     # Entry
     # ------------------------------------------------------------------ #
     def parse(self) -> ParsedQuery:
         self._check_input()
-        root = self._unwrap(self._single_statement())
+        raw = self._single_statement()
+        root = self._unwrap(raw)
+        self._check_wrapper_offset_conflict(root)
         self._check_shape(root)
         root_scope = build_scope(root)
         if root_scope is None:
@@ -252,6 +271,7 @@ class _Analyzer:
             self.catalog,
             root,
             self._freeze(self._nodes[root_scope]),
+            envelope=raw if raw is not root else None,
         )
 
     @staticmethod
@@ -323,6 +343,22 @@ class _Analyzer:
                 limit = stmt.args.get("limit")
                 if isinstance(limit, exp.Limit) and self._wrapper_limit is None:
                     self._wrapper_limit = limit
+                offset = stmt.args.get("offset")
+                if isinstance(offset, exp.Offset):
+                    if self._wrapper_offset is not None:
+                        # Two OFFSETs on wrapper levels compose additively:
+                        # the client window starts at depth o1 + o2, which
+                        # the single-root-offset model cannot express. The
+                        # LIMIT adoption above is safe with first-wins (an
+                        # outer LIMIT only ever narrows); an OFFSET does not.
+                        raise self._fail(
+                            ViolationCode.UNSUPPORTED_STATEMENT,
+                            "OFFSET appears on more than one parenthesised level, "
+                            "and their depths add up beyond what semguard can verify",
+                            "send the OFFSET once, on the outermost query",
+                            "root",
+                        )
+                    self._wrapper_offset = offset
             inner = stmt.this
             if not isinstance(inner, exp.Expression):
                 raise self._fail(
@@ -333,6 +369,25 @@ class _Analyzer:
                 )
             stmt = inner
         return stmt
+
+    def _check_wrapper_offset_conflict(self, root: exp.Expression) -> None:
+        """Fail-closed on (wrapper OFFSET) + (root's own OFFSET).
+
+        Same additive-depth reasoning as the double-wrapper refusal: the
+        root scope models ONE outermost offset, and a second one anywhere
+        on the unwrap path would place the client window deeper than the
+        value the rules check. Only reachable shapes are rejected here; a
+        single wrapper OFFSET over an offset-less root is legal and is
+        adopted by ``_resolve``.
+        """
+        if self._wrapper_offset is not None and root.args.get("offset") is not None:
+            raise self._fail(
+                ViolationCode.UNSUPPORTED_STATEMENT,
+                "the query carries an OFFSET on both the parenthesised wrapper and "
+                "the inner SELECT; their depths add up beyond what semguard can verify",
+                "send the OFFSET once, on the outermost query",
+                "root",
+            )
 
     # ------------------------------------------------------------------ #
     # Global shape checks (whole tree, fail-closed)
@@ -764,6 +819,11 @@ class _Analyzer:
             m.outputs = list(self._container_output_view(m))
             self._region(m, expr.args.get("order"), "order", outputs_first=True)
             m.limit = _limit_info(expr.args.get("limit"))
+            if m.limit is None and m.kind == "root" and self._wrapper_limit is not None:
+                m.limit = _limit_info(self._wrapper_limit)
+            m.offset = _offset_info(expr.args.get("offset"))
+            if m.offset is None and m.kind == "root" and self._wrapper_offset is not None:
+                m.offset = _offset_info(self._wrapper_offset)
             return
         select = expr
         assert isinstance(select, exp.Select)
@@ -781,6 +841,12 @@ class _Analyzer:
         m.limit = _limit_info(select.args.get("limit"))
         if m.limit is None and m.kind == "root" and self._wrapper_limit is not None:
             m.limit = _limit_info(self._wrapper_limit)
+        m.offset = _offset_info(select.args.get("offset"))
+        if m.offset is None and m.kind == "root" and self._wrapper_offset is not None:
+            # Mirrors the wrapper LIMIT adoption. Safe only because the
+            # parse-time conflict checks guarantee the root SELECT carries
+            # no OFFSET of its own whenever a wrapper OFFSET exists.
+            m.offset = _offset_info(self._wrapper_offset)
         m.equi.extend(self._equi_predicates(m))
         if m.kind == "cte" and m.cte_alias_columns is not None:
             m.outputs = self._rename_outputs(
@@ -1770,6 +1836,7 @@ class _Analyzer:
             equi_predicates=tuple(m.equi),
             outputs=tuple(m.outputs),
             limit=m.limit,
+            offset=m.offset,
             node=scope_node,
             predicates=tuple(m.predicates),
             functions=tuple(m.functions),
