@@ -35,16 +35,27 @@ every message tells the operator what to do next):
      approval reasons that no longer recompute byte-identically) ->
      APPROVAL_STALE: the approved situation no longer exists;
    - nothing drifted   -> ALLOW, SQL untouched, approver identity and
-     original request recorded in the audit trace.
+     original request recorded in the audit trace;
+8. LAST, one-time-use (increment 14, ``approval_one_time_use``): the
+   guard atomically claims the token's fingerprint in the host-supplied
+   ``registry``. Every refusal above runs BEFORE the claim, so a refused
+   resume never consumes the token - only executable SQL does. An armed
+   switch without a registry refuses fail-closed (APPROVAL_INVALID);
+   an already-consumed token is refused (APPROVAL_REPLAY). A DENIAL
+   never consumes: it is honored at step 4, above, and stays timeless
+   and idempotent no matter how often it is presented.
 
 The approver identity rides in the trace of EVERY resume verdict (approval,
 denial, and refusal alike): an auditor never needs to correlate a second
 log to know who decided, when, and on which original request.
 
-Replay note (documented limit, on purpose): the guard is stateless; inside
-its TTL a valid approved record resumes as many times as the host lets it.
-Counting executions, invalidating after first use or persisting approvals
-is the host executor's job.
+Replay note (increment 14): the guard itself stays stateless - the
+SINGLE-USE state lives in the host-owned ``registry``, exactly where the
+key and the clock already lived. With ``approval_one_time_use`` armed,
+an approved record executes exactly once; with the switch off (default),
+a valid approved record still resumes as often as the host lets it
+inside its TTL, and persistence beyond one process remains a host duty
+documented in ``semguard.registry``.
 """
 
 from __future__ import annotations
@@ -79,6 +90,7 @@ from semguard.engine.pipeline import (
 )
 from semguard.parser import parse_query
 from semguard.parser.errors import ParseFailure
+from semguard.registry import ApprovalRegistry
 from semguard.rules import evaluate_rules
 
 __all__ = ["evaluate_approval"]
@@ -100,16 +112,26 @@ def evaluate_approval(
     policy: GuardPolicy | None = None,
     *,
     authority: ApprovalAuthority,
+    registry: ApprovalRegistry | None = None,
 ) -> Verdict:
     """Resolve a human decision on a pending action; ALLOW or REJECT only.
 
-    Never raises with well-typed inputs: every failure (including this
-    module's own bugs) folds into a typed REJECT, exactly like ``evaluate``.
+    With ``approval_one_time_use`` armed, pass the host's ``registry``:
+    the approved action then executes exactly once (APPROVAL_REPLAY on
+    any second presentation). Never raises with well-typed inputs: every
+    failure (including this module's own bugs) folds into a typed
+    REJECT, exactly like ``evaluate``.
     """
     started = time.perf_counter()
     try:
         return _decide_approval(
-            proposal, submission, catalog, policy or GuardPolicy(), authority, started
+            proposal,
+            submission,
+            catalog,
+            policy or GuardPolicy(),
+            authority,
+            started,
+            registry,
         )
     except Exception as exc:  # noqa: BLE001 - the guard must never leak a crash
         return _build(
@@ -138,6 +160,7 @@ def _decide_approval(
     policy: GuardPolicy,
     authority: ApprovalAuthority,
     started: float,
+    registry: ApprovalRegistry | None = None,
 ) -> Verdict:
     request_id = proposal.request_id or uuid4().hex
     pending = submission.pending
@@ -362,15 +385,64 @@ def _decide_approval(
             approver_trace,
         )
 
-    # Nothing drifted: the approved bytes execute, and the trace carries the
-    # who/when/what of the sign-off.
+    # Nothing drifted: the approved bytes are free to execute. One last
+    # gate first when one-time-use is armed (increment 14): atomically
+    # claim the token in the host's registry. This is the ONLY consuming
+    # step of the whole flow - every refusal above runs before it, so a
+    # refused resume never burns an approval that did not execute.
+    if policy.approval_one_time_use:
+        if registry is None:
+            return _refuse(
+                proposal,
+                catalog,
+                request_id,
+                started,
+                ViolationCode.APPROVAL_INVALID,
+                "the policy arms one-time-use approvals but no registry was "
+                "supplied, so the guard cannot guarantee single execution",
+                "pass registry=... (an ApprovalRegistry the host owns - "
+                "InMemoryApprovalRegistry for a single process, durable "
+                "storage for a deployment), or disarm approval_one_time_use",
+                RiskLevel.HIGH,
+                approver_trace,
+            )
+        fingerprint = hashlib.sha256(pending.approval_token.encode("utf-8")).hexdigest()
+        # The claim is the decision: a host registry that crashes or lies
+        # here is trusted-side infrastructure (same boundary as the key) -
+        # a crash folds into the guard's INTERNAL_ERROR REJECT below.
+        if not registry.claim(
+            fingerprint, binding.expires_epoch, int(authority.now.timestamp())
+        ):
+            return _refuse(
+                proposal,
+                catalog,
+                request_id,
+                started,
+                ViolationCode.APPROVAL_REPLAY,
+                "this approval was already used once: a one-time-use approval "
+                "cannot execute a second time",
+                "re-submit the query as a NEW request and seek a fresh "
+                "approval; the consumed approval is dead even inside its TTL",
+                RiskLevel.HIGH,
+                approver_trace,
+            )
+
+    # Nothing drifted and (when armed) the token is now consumed: the
+    # approved bytes execute, and the trace carries the who/when/what
+    # of the sign-off.
     decided_at = submission.approver.decided_at.isoformat()
-    notes = (
+    final_notes: tuple[str, ...] = (
         *report.notes,
         "executed under human approval: approver "
         f"{submission.approver.approver_id} decided at {decided_at} "
         f"(original request {submission.original_request_id})",
     )
+    if policy.approval_one_time_use:
+        final_notes = (
+            *final_notes,
+            "single-use approval consumed; a replay of this approval is "
+            "refused even inside its TTL",
+        )
     return _build(
         proposal=proposal,
         catalog=catalog,
@@ -378,8 +450,8 @@ def _decide_approval(
         started=started,
         status=VerdictStatus.ALLOW,
         sql=proposal.sql,
-        notes=notes,
-        rules_triggered=_rules_triggered((), (), notes),
+        notes=final_notes,
+        rules_triggered=_rules_triggered((), (), final_notes),
         risk=pending.risk_level,
         **approver_trace,
     )

@@ -24,6 +24,7 @@ from semguard.contracts import (
     RiskLevel,
     VerdictStatus,
 )
+from semguard.registry import InMemoryApprovalRegistry
 
 GUARDED_SQL = "SELECT id FROM users WHERE deleted_at IS NULL LIMIT 100"
 
@@ -381,3 +382,149 @@ def test_every_refusal_carries_the_approver_identity(catalog):
     ):
         assert verdict.trace.approver is not None
         assert verdict.trace.approved_request_id is not None
+
+
+# --------------------------------------------------------------------------- #
+# Increment 14: one-time-use - the adversary replays an approval it owns
+# --------------------------------------------------------------------------- #
+# The adversary sees the APPROVAL_REQUIRED verdict (token included), gets
+# it approved once, then tries to execute the SAME approval twice: a
+# plain replay, a replay after the world changed, a replay past a
+# denial, a replay that burns nothing first. With the switch armed every
+# second execution attempt lands on a typed REJECT; the missing-registry
+# misconfiguration can never silently pass; and the operator-side switch
+# games (armed only after mint, disarmed only at resume) are pinned as
+# the documented behaviour, not discovered by the adversary.
+OTU = GuardPolicy(approval_one_time_use=True)
+
+
+def test_armed_switch_without_a_registry_refuses_fail_closed(catalog):
+    minted = mint(catalog, GUARDED_SQL, policy=OTU)
+    verdict = resume(catalog, minted, policy=OTU)  # no registry supplied
+    violation = _refusal(verdict)
+    assert violation.code.value == "APPROVAL_INVALID"
+    assert "no registry" in violation.message
+    # the misconfiguration refusal consumed nothing: the very same
+    # approval, registry now supplied, executes
+    ok = resume(catalog, minted, policy=OTU, registry=InMemoryApprovalRegistry())
+    assert ok.status is VerdictStatus.ALLOW
+
+
+def test_plain_replay_is_refused_and_stays_refused(catalog):
+    minted = mint(catalog, GUARDED_SQL, policy=OTU)
+    registry = InMemoryApprovalRegistry()
+    assert resume(catalog, minted, policy=OTU, registry=registry).status is VerdictStatus.ALLOW
+    for _ in range(3):  # the refusal is idempotent, never anything softer
+        violation = _refusal(resume(catalog, minted, policy=OTU, registry=registry))
+        assert violation.code.value == "APPROVAL_REPLAY"
+
+
+def test_forged_token_is_refused_before_anything_is_consumed(catalog):
+    minted = mint(catalog, GUARDED_SQL, policy=OTU)
+    registry = InMemoryApprovalRegistry()
+    # well-formed base64url parts, wrong MAC: the signature gate refuses
+    forged = _tampered_pending(
+        minted, approval_token="v1.cGxheWxvYWQ=.bWFj"  # b"playload" + b"mac"
+    )
+    verdict = resume(
+        catalog, minted, policy=OTU, registry=registry, pending=forged
+    )
+    violation = _refusal(verdict)
+    assert violation.code.value == "APPROVAL_INVALID"
+    assert "signature" in violation.message
+    # the signature gate refused BEFORE the claim: the real token was
+    # never consumed and still executes
+    ok = resume(catalog, minted, policy=OTU, registry=registry)
+    assert ok.status is VerdictStatus.ALLOW
+
+
+def test_denial_never_consumes_and_replays_stay_denials(catalog):
+    minted = mint(catalog, GUARDED_SQL, policy=OTU)
+    registry = InMemoryApprovalRegistry()
+    for _ in range(2):  # a denial is timeless, idempotent, never consuming
+        violation = _refusal(
+            resume(
+                catalog,
+                minted,
+                policy=OTU,
+                registry=registry,
+                decision=ApprovalDecision.DENIED,
+            )
+        )
+        assert violation.code.value == "APPROVAL_DENIED"
+    # the denials burned nothing: an APPROVED decision inside the TTL
+    # still executes - exactly once
+    assert resume(catalog, minted, policy=OTU, registry=registry).status is VerdictStatus.ALLOW
+    violation = _refusal(resume(catalog, minted, policy=OTU, registry=registry))
+    assert violation.code.value == "APPROVAL_REPLAY"
+
+
+def test_actor_drift_names_the_actor_before_the_replay(catalog):
+    minted = mint(catalog, GUARDED_SQL, policy=OTU)
+    registry = InMemoryApprovalRegistry()
+    assert resume(catalog, minted, policy=OTU, registry=registry).status is VerdictStatus.ALLOW
+    # a replay by a DIFFERENT actor is still an actor drift first: the
+    # fixed order names the true grievance (step 6 precedes step 8)
+    verdict = resume(
+        catalog,
+        minted,
+        policy=OTU,
+        registry=registry,
+        actor_kwargs={"tenant_id": "t1", "role": "analyst", "actor_id": "agent-9"},
+    )
+    violation = _refusal(verdict)
+    assert violation.code.value == "APPROVAL_INVALID"
+    assert "executing actor differs" in violation.message
+
+
+def test_catalog_tightening_outranks_the_replay_grievance(catalog):
+    # a query that READS the column the tightened catalog classifies PII
+    sql = "SELECT id, email FROM users WHERE deleted_at IS NULL LIMIT 100"
+    base, tightened, sql = _rebound(sql)
+    minted = mint(base, sql, policy=OTU)
+    registry = InMemoryApprovalRegistry()
+    assert resume(base, minted, policy=OTU, registry=registry).status is VerdictStatus.ALLOW
+    # the world changed since the first execution: the rule re-run
+    # (step 7) refuses BEFORE the replay check (step 8) ever runs
+    verdict = resume(tightened, minted, policy=OTU, registry=registry)
+    violation = _refusal(verdict)
+    assert violation.code.value == "PII_DENIED"
+
+
+def test_armed_only_at_resume_still_consumes_fail_safe(catalog):
+    # mint under the default policy, resume under the armed one: the
+    # switch takes effect immediately on approvals in flight
+    minted = mint(catalog, GUARDED_SQL)
+    registry = InMemoryApprovalRegistry()
+    first = resume(catalog, minted, policy=OTU, registry=registry)
+    assert first.status is VerdictStatus.ALLOW
+    violation = _refusal(resume(catalog, minted, policy=OTU, registry=registry))
+    assert violation.code.value == "APPROVAL_REPLAY"
+
+
+def test_disarmed_only_at_resume_documents_the_operator_relaxation(catalog):
+    # Operator-side switch game, PINNED as documented behaviour: the
+    # switch is a mechanism of the approval flow (like the TTL and the
+    # key), NOT an escalation trigger whose drift stales approvals. A
+    # mint under the armed policy resumed under a disarmed one does not
+    # consume - an audited operator decision, the same trust boundary as
+    # handing the host's key to the executor.
+    minted = mint(catalog, GUARDED_SQL, policy=OTU)
+    registry = InMemoryApprovalRegistry()
+    first = resume(catalog, minted, registry=registry)  # default policy at resume
+    assert first.status is VerdictStatus.ALLOW
+    assert not any("single-use approval consumed" in n for n in first.trace.notes)
+    assert resume(catalog, minted, registry=registry).status is VerdictStatus.ALLOW
+
+
+def test_registry_crash_folds_into_a_critical_internal_error(catalog):
+    class ExplodingRegistry:
+        def claim(self, token_fingerprint: str, expires_epoch: int, now_epoch: int) -> bool:
+            raise RuntimeError("host storage is down")
+
+    minted = mint(catalog, GUARDED_SQL, policy=OTU)
+    verdict = resume(catalog, minted, policy=OTU, registry=ExplodingRegistry())
+    violation = _refusal(verdict)
+    assert violation.code.value == "INTERNAL_ERROR"
+    assert violation.risk is RiskLevel.CRITICAL
+    assert "RuntimeError" in violation.message

@@ -20,9 +20,10 @@ Verdicts: `ALLOW`, `REWRITE`, `CLARIFY`, `APPROVAL_REQUIRED`, `REJECT` (fail-clo
 | 11 | Table synonyms `R-SYN-001` (catalog-declared, mono-target by construction; parser resolves to the canonical table, `SYNONYM_COLLISION` refusals for taken keys / twins / CTE captures / correlated captures; AST rename of the reference, name-qualifications and qualified stars) | done |
 | 12 | CTE-first binding closed out: the increment-11 "aliased CTE binds to the table" debt disproven (32 probe forms, sqlglot 30.40 and 30.41), the contract frozen (C1–C4 suite) and a divergence net wired into the parser (own path-based visibility, cross-checked both ways, recursive-anchor exception) | done |
 | 13 | `GuardPolicy` declarative escalation triggers: `approval_roles` (exact, case-sensitive), `approval_cost_over` (frozen additive cost model v1), `approval_on_star_select`; strict standalone YAML policy loader (`semguard.policy`); `recursive_anchor_path` wired in the parser | done |
+| 14 | One-time-use approvals: `approval_one_time_use` policy switch, host-owned `ApprovalRegistry` protocol (`claim` = atomic test-and-set on the token fingerprint), `APPROVAL_REPLAY` refusal, claim-last ordering (only executable SQL consumes, denials and refusals never do), shipped `InMemoryApprovalRegistry`, example policy + end-to-end demo section | done |
 
 Foundation verified (Python 3.12, pydantic 2.14, PyYAML 6.0.5, sqlglot 30.41,
-pytest 9.2): 801 tests green, `ruff check .` clean, `mypy src` (strict) clean.
+pytest 9.2): 826 tests green, `ruff check .` clean, `mypy src` (strict) clean.
 Rule red-team: 13/13 independent probes blocked or rewritable, 0 fail-open;
 parser red-team regression: 26/26 still fail-closed; rewriter red-team:
 36/36 independent probes converge (loop clean, idempotent, injection-safe
@@ -72,6 +73,18 @@ names stay unknown) is refused with `SYNONYM_COLLISION` and never
 rewritten; the approval path only ever signs canonical bytes, the approved
 bytes resume to ALLOW, resubmitting the synonym SQL under the approval is
 refused; and a forged canonical target dies in the rewriter's default-deny.
+Approval replay red-team (increment 14, out of tree): 9/9 probes, 0
+fail-open in the guard - a plain replay inside the TTL, 8 concurrent
+resumes of one approval (exactly one ALLOW), adversarial denial/approval
+interleavings (each verdict names its true grievance), a
+whitespace-spliced token (structure refuses before the claim, the
+registry stays intact), identical double mints (the fingerprint is a
+pure function of the mint inputs - consuming one kills both,
+fail-closed), the example policy armed without a registry (refused
+fail-closed), and the two documented freezes: the guard keeps no hidden
+state (two fresh registries replay the same token - durability is the
+host's deployment choice) and the disarmed default replays exactly as
+V0.2 did.
 
 ## Dev setup
 
@@ -792,5 +805,91 @@ python examples/end_to_end.py   # five-verdict walkthrough on a frozen clock
   inside the TTL (one-time-use registry), the last stateless compromise
   before V0.2 closes.
 - Everything re-enters the guard canonically: 801 tests green, 7/7
+  red-team probes, `ruff` clean, `mypy --strict` clean, and the sealed
+  archive's full suite re-ran green from its own extracted copy.
+
+## Decisions log (V0.2, increment 14 — one-time-use approvals, `APPROVAL_REPLAY`)
+
+- **The last stateless compromise, closed.** Increment 8 documented the hole
+  and increment 13 named it "the last stateless compromise before V0.2
+  closes": inside its TTL a valid approved record resumed as many times as
+  the host let it. This increment arms single execution
+  (`approval_one_time_use`, default-off, so a default policy stays
+  byte-for-byte V0.2) and closes the hole WITHOUT moving guard state
+  in-house: the host owns the state, exactly as it already owns the key and
+  the clock.
+- **The registry is a typed contract, not a guard-owned store.**
+  `ApprovalRegistry` is a structural `Protocol` with ONE method:
+  `claim(token_fingerprint, expires_epoch, now_epoch) -> bool` — an
+  atomic test-and-set (the first claim returns True and consumes; every
+  later one returns False; the HOST guarantees the atomicity - a lock, a
+  database row, Redis SETNX). The guard only ever stores the SHA-256
+  FINGERPRINT of the token, never the token itself: a registry that leaks
+  into a log dump is inert material that can verify nothing and mint
+  nothing. `expires_epoch` rides along so a durable registry can size its
+  TTL; `now_epoch` enables lazy garbage collection.
+  `InMemoryApprovalRegistry` ships for tests, demos and single-process
+  hosts (thread-safe; entries purge under the claim's own lock, and a
+  purged entry is provably unreachable: the guard's expiry check refuses
+  an expired token BEFORE the claim, so nothing ever resurrects). Its
+  restart gap is fail-open BY DESIGN and documented — durability is a
+  deployment decision, not a detail.
+- **The claim runs LAST, and the order is the contract.** The claim is step
+  8 of the resume path, after the full rule re-run and the drift check:
+  every refusal above runs BEFORE it, so a refused resume never burns an
+  approval that did not execute — a STALE resume leaves the token whole,
+  and the drift that caused it can even be repaired (policy restored →
+  ALLOW). A DENIAL never consumes: it is honored at step 4, timeless and
+  idempotent however often it is presented. And once consumed, the fixed
+  order keeps telling the truth: a replayed expired token is
+  APPROVAL_EXPIRED, a replayed actor drift is actor drift, a replay after
+  the world tightened is the rule's own REJECT — the replay verdict fires
+  only when every earlier gate was silent, so the operator always reads
+  the PRIMARY grievance, never a misleading "already used".
+- **Fail-closed on misconfiguration, never a silent pass.** Arming the
+  switch without supplying a registry refuses the resume with
+  APPROVAL_INVALID and a hint naming both fixes (pass a registry, or
+  disarm the switch): the armed switch guarantees single execution or
+  refuses, never "best effort". A registry that CRASHES folds into the
+  engine's INTERNAL_ERROR REJECT — the query never executes on a
+  maybe-consumed state, trusted side or not.
+- **Switch flips are an operator decision, pinned in both directions.**
+  The one-time-use switch is a MECHANISM of the approval flow (like the
+  TTL and the signing key), not an escalation trigger: it deliberately
+  does not enter `_approval_reasons`, so flipping it does not stale
+  approvals in flight. Armed-only-at-resume consumes immediately
+  (fail-safe on the in-flight stock); disarmed-only-at-resume stops
+  consuming — an operator relaxation with the same trust boundary as
+  handing the host's key to the executor, audited by the config and
+  frozen by test. The threat model is the agent; the operator is trusted
+  side, exactly like the registry itself.
+- **The audit story closes too.** The one ALLOW that consumes carries the
+  trace note "single-use approval consumed; a replay of this approval is
+  refused even inside its TTL" — an executor knows from the verdict alone
+  that the approval is spent. `examples/policy.yaml` documents the switch
+  (loaded and pinned by the loader suite) and the end-to-end demo shows
+  the mint → approve → consume → replay-refused round trip live
+  (section 11, frozen by the release suite).
+- **Red-team (out of tree, 9/9 PASS, 0 fail-open in the guard)**: plain
+  replay; 8 concurrent resumes through the full engine (exactly one
+  ALLOW); adversarial interleavings of denial and approval; a
+  whitespace-spliced token (structure refuses before the claim, registry
+  intact); identical double mints (the fingerprint is a pure function of
+  the mint inputs — consuming one kills both, fail-closed); the armed
+  example policy without a registry (refused); and the two documented
+  freezes — the guard keeps NO hidden state (two fresh registries replay
+  the same token: the state lives in the host), and the disarmed default
+  still replays exactly as V0.2 did.
+- **Known limits (deliberate)**: the shipped in-memory registry forgets on
+  restart (durable hosts implement the protocol against Redis or a
+  database); the registry is trusted side (a lying registry voids
+  single-use the same way a leaked key voids signatures); one-time-use is
+  per-TOKEN, not per-request-semantics (two identical mints share a
+  fingerprint — a deliberate, fail-closed consequence of deterministic
+  minting); and the switch does not stale in-flight approvals on flip
+  (operator trust, pinned). With the replay compromise closed, V0.2 now
+  heads to close-out: the full review, the final tag and the sealed
+  archive.
+- Everything re-enters the guard canonically: 826 tests green, 9/9
   red-team probes, `ruff` clean, `mypy --strict` clean, and the sealed
   archive's full suite re-ran green from its own extracted copy.

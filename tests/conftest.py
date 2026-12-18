@@ -72,6 +72,8 @@ def resume(catalog, verdict: Verdict, **kwargs) -> Verdict:
 
     Defaults mirror the mint side exactly (same SQL bytes, same actor,
     same key); every keyword exists to break exactly one thing at a time.
+    ``registry`` (increment 14) is the host's one-time-use state; pass
+    it together with a policy that arms ``approval_one_time_use``.
     """
     pending: PendingAction = kwargs.pop("pending", None) or verdict.pending_action
     decision = kwargs.pop("decision", ApprovalDecision.APPROVED)
@@ -79,6 +81,7 @@ def resume(catalog, verdict: Verdict, **kwargs) -> Verdict:
     decided_at = kwargs.pop("decided_at", None)
     policy = kwargs.pop("policy", None)
     sql = kwargs.pop("sql", None)
+    registry = kwargs.pop("registry", None)
     if sql is None:
         sql = pending.sql
     original_request_id = kwargs.pop("original_request_id", None) or verdict.trace.request_id
@@ -94,7 +97,12 @@ def resume(catalog, verdict: Verdict, **kwargs) -> Verdict:
         original_request_id=original_request_id,
     )
     return evaluate_approval(
-        proposal, submission, catalog, policy, authority=authority(at, ttl, secret)
+        proposal,
+        submission,
+        catalog,
+        policy,
+        authority=authority(at, ttl, secret),
+        registry=registry,
     )
 
 

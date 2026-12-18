@@ -28,3 +28,15 @@ approval_cost_over: 12
 # Escalate any query containing a star select (unenumerated output
 # columns), anywhere in the tree - root, CTE or subquery.
 approval_on_star_select: true
+
+# One-time-use approvals (increment 14): an approved action resumes
+# EXACTLY ONCE. evaluate_approval then requires the host's registry
+# (semguard.registry): pass InMemoryApprovalRegistry for a single
+# process, or any ApprovalRegistry backed by durable storage for a
+# deployment. A second presentation of the same approval is refused
+# (APPROVAL_REPLAY), even inside its TTL; arming the switch without
+# supplying a registry refuses every resume fail-closed. Refused
+# resumes never consume the token - only executable SQL does.
+# Default off: a valid approval resumes as often as presented inside
+# its TTL (counting executions is then the host executor's job).
+approval_one_time_use: true

@@ -24,11 +24,13 @@ from pydantic import ValidationError
 from semguard.approval import ApprovalAuthority, ApprovalKey
 from semguard.contracts import (
     ApprovalDecision,
+    GuardPolicy,
     PendingAction,
     RiskLevel,
     VerdictStatus,
 )
 from semguard.engine import evaluate
+from semguard.registry import InMemoryApprovalRegistry
 
 # A query needing no rewrite under bypass: the pending action binds the
 # actor's own bytes, and the resume path re-runs the rules on them.
@@ -140,13 +142,80 @@ def test_resume_is_deterministic(catalog):
     assert first.trace.rules_triggered == second.trace.rules_triggered
 
 
-def test_replay_within_ttl_executes_again(catalog):
-    # documented behaviour: the guard is stateless; counting executions is
-    # the host executor's job. An approved record resumes as often as
-    # presented, inside its TTL.
+def test_replay_within_ttl_executes_again_when_one_time_use_is_off(catalog):
+    # Default-off compatibility (increment 14): without the switch and
+    # without a registry, an approved record still resumes as often as
+    # presented, inside its TTL - byte-for-byte the pre-increment
+    # behaviour. Arming the switch (below) is what buys single execution.
     minted = mint(catalog, GUARDED_SQL)
     assert resume(catalog, minted).status is VerdictStatus.ALLOW
     assert resume(catalog, minted).status is VerdictStatus.ALLOW
+
+
+# --------------------------------------------------------------------------- #
+# One-time-use (increment 14): an armed policy plus a registry
+# --------------------------------------------------------------------------- #
+OTU = GuardPolicy(approval_one_time_use=True)
+
+
+def test_one_time_use_resumes_exactly_once(catalog):
+    minted = mint(catalog, GUARDED_SQL, policy=OTU)
+    registry = InMemoryApprovalRegistry()
+    first = resume(catalog, minted, policy=OTU, registry=registry)
+    assert first.status is VerdictStatus.ALLOW
+    assert first.sql == GUARDED_SQL
+    replay = resume(catalog, minted, policy=OTU, registry=registry)
+    assert replay.status is VerdictStatus.REJECT
+    violation = replay.violations[0]
+    assert violation.code.value == "APPROVAL_REPLAY"
+    assert violation.risk is RiskLevel.HIGH
+    assert "fresh approval" in violation.hint
+    # the replay verdict is a resume verdict: the approver still rides
+    assert replay.trace.approver is not None
+
+
+def test_one_time_use_consumption_rides_in_the_allow_trace(catalog):
+    minted = mint(catalog, GUARDED_SQL, policy=OTU)
+    verdict = resume(catalog, minted, policy=OTU, registry=InMemoryApprovalRegistry())
+    assert verdict.status is VerdictStatus.ALLOW
+    assert any("single-use approval consumed" in note for note in verdict.trace.notes)
+    # and the ordinary approval note is still there
+    assert any("executed under human approval" in note for note in verdict.trace.notes)
+
+
+def test_one_time_use_two_distinct_tokens_are_independent(catalog):
+    registry = InMemoryApprovalRegistry()
+    first = mint(catalog, GUARDED_SQL, policy=OTU, request_id="req-a")
+    second = mint(catalog, GUARDED_SQL, policy=OTU, request_id="req-b")
+    assert resume(catalog, first, policy=OTU, registry=registry).status is VerdictStatus.ALLOW
+    assert resume(catalog, second, policy=OTU, registry=registry).status is VerdictStatus.ALLOW
+
+
+def test_one_time_use_refusals_never_burn_the_token(catalog):
+    minted = mint(catalog, GUARDED_SQL, policy=OTU)
+    registry = InMemoryApprovalRegistry()
+    # A STALE resume (policy drifted) is a refusal: it must NOT consume.
+    drifted = GuardPolicy(approval_one_time_use=True, approval_cost_over=0)
+    stale = resume(catalog, minted, policy=drifted, registry=registry)
+    assert stale.violations[0].code.value == "APPROVAL_STALE"
+    # Policy restored: the approval is whole and executes - once.
+    ok = resume(catalog, minted, policy=OTU, registry=registry)
+    assert ok.status is VerdictStatus.ALLOW
+    replay = resume(catalog, minted, policy=OTU, registry=registry)
+    assert replay.violations[0].code.value == "APPROVAL_REPLAY"
+
+
+def test_one_time_use_expiry_precedes_the_replay_check(catalog):
+    minted = mint(catalog, GUARDED_SQL, policy=OTU, ttl=60)  # expires 12:01
+    registry = InMemoryApprovalRegistry()
+    at_half = resume(
+        catalog, minted, policy=OTU, registry=registry, at=MINT_AT + timedelta(seconds=30)
+    )
+    assert at_half.status is VerdictStatus.ALLOW
+    expired_replay = resume(catalog, minted, policy=OTU, registry=registry)  # 12:30
+    # The fixed order: the expiry check (step 5) names the true grievance
+    # before the replay check (step 8) ever runs.
+    assert expired_replay.violations[0].code.value == "APPROVAL_EXPIRED"
 
 
 def test_expired_approval_is_refused(catalog):

@@ -26,6 +26,7 @@ from semguard import (
     ApprovalSubmission,
     ApproverContext,
     GuardPolicy,
+    InMemoryApprovalRegistry,
     ProposedQuery,
     Verdict,
     VerdictStatus,
@@ -287,12 +288,66 @@ def main() -> None:
         and v10c.violations[0].code.value == "APPROVAL_STALE",
     )
 
+    # 11 - one-time-use approvals (increment 14) ----------------------------
+    # The deployment arms single execution and supplies the host's registry
+    # (here the shipped in-memory one): an approved action resumes EXACTLY
+    # ONCE, and a replay inside the TTL is refused with the reason spelled
+    # out. Refused resumes consume nothing - only executable SQL does.
+    one_time = GuardPolicy(
+        approval_cost_over=2, approval_roles={"analyst"}, approval_one_time_use=True
+    )
+    v11 = evaluate(
+        ProposedQuery(sql=sql10, actor=ANALYST, request_id="demo-11"),
+        catalog,
+        one_time,
+        authority=ApprovalAuthority(key, 3600, MINT_AT),
+    )
+    show("11. APPROVAL_REQUIRED - one-time-use armed", sql10, ANALYST, v11)
+    pending11 = v11.pending_action
+    assert pending11 is not None
+
+    registry = InMemoryApprovalRegistry()
+
+    def submit11() -> Verdict:
+        proposal = ProposedQuery(sql=pending11.sql, actor=ANALYST, request_id="demo-11b")
+        submission = ApprovalSubmission(
+            decision=ApprovalDecision.APPROVED,
+            approver=APPROVER,
+            pending=pending11,
+            original_request_id="demo-11",
+        )
+        return evaluate_approval(
+            proposal,
+            submission,
+            catalog,
+            one_time,
+            authority=ApprovalAuthority(key, 3600, RESUME_AT),
+            registry=registry,
+        )
+
+    v11b = submit11()
+    show("11b. The human approves - the token is consumed, once",
+         pending11.sql, ANALYST, v11b)
+    record(
+        "approved bytes execute exactly once under one-time-use",
+        v11b.status is VerdictStatus.ALLOW and v11b.sql == pending11.sql,
+    )
+
+    v11c = submit11()
+    show("11c. The same approval is replayed inside its TTL - refused",
+         pending11.sql, ANALYST, v11c)
+    record(
+        "a replayed one-time approval is refused, never executed",
+        v11c.status is VerdictStatus.REJECT
+        and v11c.violations[0].code.value == "APPROVAL_REPLAY",
+    )
+
     # The one invariant an executor can rely on, demonstrated live ---------------
     record(
         "invariant: sql is set iff the verdict is executable",
         all(
             v.executable == (v.sql is not None)
-            for v in (v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v10b, v10c)
+            for v in (v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v10b, v10c, v11, v11b, v11c)
         ),
     )
 
@@ -300,8 +355,8 @@ def main() -> None:
     print(RULE)
     print(f"semguard {semguard.__version__} end-to-end demo: "
           f"{len(checks)} checks, {len(unexpected)} unexpected")
-    print("replay note: the guard is stateless - the host executor enforces "
-          "one-shot semantics and denial memory")
+    print("replay note: one-time-use is armed through the policy and enforced "
+          "by the host's registry - the guard itself stays stateless")
     if unexpected:
         raise SystemExit("unexpected: " + ", ".join(unexpected))
 

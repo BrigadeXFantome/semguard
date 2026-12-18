@@ -23,18 +23,21 @@ from semguard.contracts import (
     max_risk,
 )
 from semguard.engine import evaluate, evaluate_approval
+from semguard.registry import ApprovalRegistry, InMemoryApprovalRegistry
 
 __all__ = [
     "ActorContext",
     "ApprovalAuthority",
     "ApprovalDecision",
     "ApprovalKey",
+    "ApprovalRegistry",
     "ApprovalSubmission",
     "ApproverContext",
     "AuditTrace",
     "Clarification",
     "ClarificationOption",
     "GuardPolicy",
+    "InMemoryApprovalRegistry",
     "PendingAction",
     "ProposedQuery",
     "RewriteChange",
@@ -50,4 +53,4 @@ __all__ = [
     "max_risk",
 ]
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

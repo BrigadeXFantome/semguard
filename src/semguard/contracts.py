@@ -117,6 +117,8 @@ class ViolationCode(StrEnum):
     APPROVAL_EXPIRED = "APPROVAL_EXPIRED"
     APPROVAL_INVALID = "APPROVAL_INVALID"
     APPROVAL_STALE = "APPROVAL_STALE"
+    # One-time-use approvals (increment 14): the token already resumed once
+    APPROVAL_REPLAY = "APPROVAL_REPLAY"
 
 
 class RewriteKind(StrEnum):
@@ -224,12 +226,25 @@ class GuardPolicy(_Strict):
     statement-shape trigger family cannot exist on this read-only engine -
     DML is rejected fail-closed long before the policy layer runs; it
     lands with DML support (V0.3+).
+
+    Increment 14 adds ``approval_one_time_use``: when armed, an approved
+    action resumes EXACTLY ONCE. ``evaluate_approval`` then requires a
+    host-owned ``registry`` (an ``ApprovalRegistry``) and atomically
+    claims the token's fingerprint as the LAST step before releasing
+    the SQL: a second presentation of the same approval is refused
+    (APPROVAL_REPLAY), and arming the switch without supplying a
+    registry refuses every resume fail-closed instead of silently
+    passing. Refused resumes never consume the token - only the verdict
+    that releases executable SQL does. Default off: a valid approval
+    resumes as often as presented inside its TTL (the V0.2 behaviour,
+    unchanged byte for byte).
     """
 
     approval_on_bypass_tenant: bool = True
     approval_roles: frozenset[str] = frozenset()
     approval_cost_over: int | None = Field(default=None, ge=0)
     approval_on_star_select: bool = False
+    approval_one_time_use: bool = False
 
     @field_validator("approval_roles", mode="before")
     @classmethod

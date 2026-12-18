@@ -33,6 +33,7 @@ def test_example_policy_file_loads_and_matches_its_comments():
         approval_roles=frozenset({"junior_analyst", "intern"}),
         approval_cost_over=12,
         approval_on_star_select=True,
+        approval_one_time_use=True,
     )
 
 
@@ -49,12 +50,14 @@ def test_full_round_trip_text_to_contract():
         "approval_roles: [a, b]\n"
         "approval_cost_over: 3\n"
         "approval_on_star_select: true\n"
+        "approval_one_time_use: true\n"
     )
     assert policy == GuardPolicy(
         approval_on_bypass_tenant=False,
         approval_roles=frozenset({"a", "b"}),
         approval_cost_over=3,
         approval_on_star_select=True,
+        approval_one_time_use=True,
     )
 
 
@@ -75,6 +78,7 @@ def test_null_ceiling_disarms_the_cost_trigger():
         ("approval_roles: ['ok', '']", "non-empty strings"),
         ("approval_roles: [' padded']", "whitespace padding"),
         ("approval_roles: ['dup', 'dup']", "duplicate approval role 'dup'"),
+        ("approval_one_time_use: 'nope'", "approval_one_time_use"),
         ("surprise_switch: true", "surprise_switch"),
     ],
 )

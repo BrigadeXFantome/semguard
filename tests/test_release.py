@@ -39,6 +39,8 @@ def test_end_to_end_example_runs_clean_and_prints_every_verdict() -> None:
         "RENAME_TABLE",
         "10. APPROVAL_REQUIRED",
         "APPROVAL_STALE",
+        "11. APPROVAL_REQUIRED",
+        "APPROVAL_REPLAY",
         "0 unexpected",
     ):
         assert marker in result.stdout, marker
