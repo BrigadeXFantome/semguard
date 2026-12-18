@@ -8,7 +8,8 @@ way to ALLOW is the exact approved bytes, the exact actor, the same key,
 inside the TTL, under a world the rules still accept.
 """
 
-from base64 import urlsafe_b64encode
+import json
+from base64 import b64decode, urlsafe_b64encode
 from datetime import timedelta
 
 import pytest
@@ -141,6 +142,33 @@ def test_valid_mac_over_garbage_payload_is_still_refused(catalog):
     verdict = resume(catalog, minted, pending=_tampered_pending(minted, approval_token=token))
     violation = _refusal(verdict)
     assert violation.code.value == "APPROVAL_INVALID"
+
+
+@pytest.mark.parametrize(
+    "epoch",
+    ["1734.9", "1_795129201", "+1795129201", " 1795129201", "١٧٩٥١٢٩٢٠١"],
+)
+def test_noncanonical_epoch_with_a_valid_mac_is_a_forged_token_refusal(catalog, epoch):
+    # white-box (increment-9 red team): the MAC is the key's own, only the
+    # payload's epoch field is malformed. Before the hardening, int() raised
+    # inside open() and the flow answered an INTERNAL_ERROR-shaped guard bug;
+    # a malformed field must read as a FORGED token instead.
+    minted = mint(catalog, GUARDED_SQL)
+    original = minted.pending_action.approval_token
+    assert original is not None
+    fields = json.loads(b64decode(original.split(".")[1], altchars=b"-_", validate=True))
+    fields[5] = epoch
+    raw = json.dumps(fields, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    token = (
+        "v1."
+        + urlsafe_b64encode(raw).decode("ascii")
+        + "."
+        + urlsafe_b64encode(ApprovalKey(APPROVAL_SECRET)._mac(raw)).decode("ascii")
+    )
+    verdict = resume(catalog, minted, pending=_tampered_pending(minted, approval_token=token))
+    violation = _refusal(verdict)
+    assert violation.code.value == "APPROVAL_INVALID"
+    assert violation.risk is RiskLevel.CRITICAL
 
 
 # --------------------------------------------------------------------------- #

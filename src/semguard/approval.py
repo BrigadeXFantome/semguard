@@ -230,7 +230,14 @@ class ApprovalAuthority:
 
 
 def _decode_payload(payload: bytes) -> list[str]:
-    """Parse and validate the canonical payload: exactly 8 strings, v1 head."""
+    """Parse and validate the canonical payload: exactly 8 strings, v1 head,
+    and a canonical integer expiry epoch (the mint path writes ``str(int(...))``).
+
+    A non-canonical epoch - float text, underscores, unicode digits, a sign,
+    padding whitespace - is a malformed or forged payload: it refuses as a
+    typed token error instead of letting ``int()`` raise downstream, which
+    would masquerade as an INTERNAL_ERROR-shaped guard bug (found by the
+    increment-9 red team, frozen in the suite)."""
     try:
         raw: object = json.loads(payload.decode("utf-8"))
     except Exception as exc:  # noqa: BLE001 - any parse failure is one typed error
@@ -244,4 +251,7 @@ def _decode_payload(payload: bytes) -> list[str]:
             raise ApprovalTokenError("token payload fields must all be strings")
     if raw[0] != _TOKEN_VERSION:
         raise ApprovalTokenError(f"unsupported payload version {raw[0]!r}")
-    return list[str](raw)  # validated: all 8 elements are str
+    epoch = raw[5]
+    if not (epoch.isascii() and epoch.isdigit()):
+        raise ApprovalTokenError(f"token expiry epoch {epoch!r} is not a canonical integer")
+    return list[str](raw)  # validated: all 8 elements are str, epoch canonical

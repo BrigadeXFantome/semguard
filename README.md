@@ -3,7 +3,7 @@
 Deterministic validation layer between AI agents and their executors (SQL first).
 Verdicts: `ALLOW`, `REWRITE`, `CLARIFY`, `APPROVAL_REQUIRED`, `REJECT` (fail-closed).
 
-## Status: V0.1 in progress
+## Status: V0.1 complete (tag v0.1.0)
 
 | Increment | Content | State |
 |---|---|---|
@@ -15,10 +15,10 @@ Verdicts: `ALLOW`, `REWRITE`, `CLARIFY`, `APPROVAL_REQUIRED`, `REJECT` (fail-clo
 | 6 | Decision engine (REJECT > APPROVAL_REQUIRED > CLARIFY > REWRITE > ALLOW) + audit trace + `pending_action` | done |
 | 7 | Ambiguity rules (CLARIFY): `R-AMB-001` column readings, `R-CART-001` cartesian-with-declared-join, worst-case lineage | done |
 | 8 | Approval flow: signed `approval_token` + expiry on the pending action, `evaluate_approval` resume gate, approver identity in the trace | done |
-| 9 | V0.1 close-out: out-of-tree approval red-team probes, end-to-end usage example, tag v0.1.0 | next |
+| 9 | V0.1 close-out: end-to-end usage example (tested by the release suite), public API at the package top level, approval red-team hardening (canonical-epoch tokens) + 19 out-of-tree probes, tag v0.1.0 | done |
 
-Foundation verified (Python 3.12, pydantic 2.12, PyYAML 6.0.3, sqlglot 30,
-pytest 9): 553 tests green, `ruff check .` clean, `mypy src` (strict) clean.
+Foundation verified (Python 3.12, pydantic 2.14, PyYAML 6.0.5, sqlglot 30.41,
+pytest 9.2): 560 tests green, `ruff check .` clean, `mypy src` (strict) clean.
 Rule red-team: 13/13 independent probes blocked or rewritable, 0 fail-open;
 parser red-team regression: 26/26 still fail-closed; rewriter red-team:
 36/36 independent probes converge (loop clean, idempotent, injection-safe
@@ -32,6 +32,15 @@ tenant-type confusion, dialect and clock games, catalog/policy/flag drift -
 and the only path to ALLOW is the exact approved bytes, the exact actor,
 the same key, inside the TTL, under a world the rules still accept.
 0 fail-open.
+Approval red-team (increment 9, out of tree): 19 independent probe shapes
++ 4 harness invariants, 0 fail-open - pre-rewrite bytes, record splicing,
+unsigned-reasons tampering, white-box payload surgery (field count, types,
+swapped identity, non-canonical epochs, standard-alphabet base64), sub-second
+TTL truncation (expires early, never allows late), cross-tenant and
+anonymous-identity splices - plus the by-design freezes: role drift, privilege
+grants, fresh executing request ids, world widening, denial amnesia and
+re-encoded-but-equivalent payloads all resume, and every refusal audits its
+approver with no INTERNAL_ERROR leaking out of the flow.
 
 ## Dev setup
 
@@ -39,6 +48,7 @@ the same key, inside the TTL, under a world the rules still accept.
 python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
 pytest
+python examples/end_to_end.py   # five-verdict walkthrough on a frozen clock
 ```
 
 ## Decisions log (V0.1)
@@ -404,3 +414,55 @@ pytest
   `request_id` correlation across mint and resume is the host's
   `trace.request_id` bookkeeping (the token binds it, so a mismatched
   presentation is refused).
+
+## Decisions log (V0.1, increment 9 - close-out, tag v0.1.0)
+
+- **The end-to-end usage example ships, and it is tested**: `examples/end_to_end.py`
+  walks the shop catalog through all five verdicts (a PII column refused, a
+  guard-injected rewrite, a byte-identical allow, an ambiguous-column
+  question with catalog-verified options, a bypass read gated on a human)
+  and follows the approval flow to a denial, then to a human-approved
+  execution of the exact approved bytes - every step on an explicit frozen
+  clock, because the guard never reads a wall clock. The release suite
+  executes the script as a subprocess (`tests/test_release.py`) and checks
+  it exits 0 with every status printed: a doc that cannot rot. The same
+  suite asserts the tag - pyproject `version` == `semguard.__version__` ==
+  `0.1.0`.
+- **The public API is complete at the package top level**: `import semguard`
+  now exposes `evaluate`, `evaluate_approval`, the approval vocabulary
+  (`ApprovalAuthority`, `ApprovalKey`, `ApprovalDecision`,
+  `ApprovalSubmission`, `ApproverContext`) and every contract type a host
+  needs - no deep imports to integration-code against.
+- **Red-team hardening found and fixed one rough edge**: a token whose MAC
+  verifies but whose expiry field is not a canonical integer (`"1734.9"`,
+  `"1_795129201"`, unicode digits, sign, padding) used to raise inside
+  `open()` and surface as an INTERNAL_ERROR-shaped guard bug - closed, but
+  mislabelled: a malformed payload field is a forged-token problem, not a
+  semguard bug. `_decode_payload` now requires the canonical ASCII-integer
+  form the mint path writes, so the refusal is a typed APPROVAL_INVALID at
+  CRITICAL (frozen in the suite, five shapes; re-probed out of tree).
+- **Out-of-tree approval red-team (close-out round)**: 19 probe shapes + 4
+  harness invariants against vectors the increment-8 suite does not freeze.
+  Fail-closed (13): pre-rewrite bytes at resume, record splicing across two
+  legitimate pending actions, tampered reasons under a valid token
+  (recomputation catches what the signature never bound), anonymous resume
+  of a named approval, same-type cross-tenant splicing, white-box payload
+  surgery (7/9 fields, non-string field, swapped identity fields,
+  unicode-digit and underscore epochs, standard-alphabet base64), and
+  sub-second TTL truncation (the bound epoch floors, so the approval dies
+  at the boundary - never allows late). By-design freezes (6): role drift
+  resumes (role grants nothing - audit label), a privilege grant between
+  mint and resume resumes (a grant is safe by construction), a fresh
+  executing request id resumes (the token binds the ORIGINAL one), a
+  widened world resumes (adding tables is not drift for an unchanged
+  query), a denial is NOT remembered (stateless by design - the host must
+  persist denials; frozen so integrators see it), and a semantics-identical
+  re-encoded payload resumes (the MAC binds bytes, the checks bind
+  semantics). Harness (4): resume outcomes are always ALLOW or REJECT,
+  every refusal audits its approver and original request, nothing refused
+  is executable, and no INTERNAL_ERROR leaks out of the flow.
+- **Known limits (V0.1, deliberate, for V0.2+)**: OFFSET is unguarded; a
+  single-target table synonym is a REWRITE candidate, not a question;
+  `GuardPolicy` has one switch (cost/shape/role triggers later); the guard
+  stores nothing, so replay counting, first-use invalidation and denial
+  persistence are host-executor duties.

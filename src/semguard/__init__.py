@@ -1,7 +1,11 @@
 """semguard: pre-flight semantic guard for AI agents."""
 
+from semguard.approval import ApprovalAuthority, ApprovalKey
 from semguard.contracts import (
     ActorContext,
+    ApprovalDecision,
+    ApprovalSubmission,
+    ApproverContext,
     AuditTrace,
     Clarification,
     ClarificationOption,
@@ -18,10 +22,15 @@ from semguard.contracts import (
     ViolationCode,
     max_risk,
 )
-from semguard.engine import evaluate
+from semguard.engine import evaluate, evaluate_approval
 
 __all__ = [
     "ActorContext",
+    "ApprovalAuthority",
+    "ApprovalDecision",
+    "ApprovalKey",
+    "ApprovalSubmission",
+    "ApproverContext",
     "AuditTrace",
     "Clarification",
     "ClarificationOption",
@@ -37,7 +46,8 @@ __all__ = [
     "VerdictStatus",
     "ViolationCode",
     "evaluate",
+    "evaluate_approval",
     "max_risk",
 ]
 
-__version__ = "0.1.0.dev0"
+__version__ = "0.1.0"
