@@ -5,7 +5,7 @@ The parser's contract (fail-closed): either it returns a fully resolved
 It produces facts (scopes, sources, lineage, join predicates), never a
 verdict - verdicts are the engine's job (increment 6).
 
-Semantics implemented (V0.1, verified against sqlglot 30.40):
+Semantics implemented (V0.1, verified against sqlglot 30.40 and 30.41):
 - one statement only, SELECT / set-operation trees only;
 - scopes: root, CTEs (incl. recursive), derived tables, scalar/IN/EXISTS
   subqueries, union branches; correlated references climb parent scopes
@@ -14,11 +14,18 @@ Semantics implemented (V0.1, verified against sqlglot 30.40):
 - identifiers: unquoted match case-insensitively (catalog is lowercase);
   quoted identifiers match exactly, so a quoted mixed-case name can never
   match a catalog declaration (fail-closed);
-- CTE shadowing: a CTE shadows a same-named catalog table; a CTE cannot be
-  referenced before its definition, and cannot reference itself without
-  WITH RECURSIVE. In a WITH RECURSIVE, the anchor branch never sees the
-  working table: a same-named reference inside the anchor binds to the
-  real catalog table, exactly like PostgreSQL;
+- CTE shadowing: a CTE shadows a same-named catalog table (and a declared
+  synonym); a CTE cannot be referenced before its definition, and cannot
+  reference itself without WITH RECURSIVE. In a WITH RECURSIVE, the anchor
+  branch never sees the working table: a same-named reference inside the
+  anchor binds to the real catalog table, exactly like PostgreSQL;
+- CTE-first binding is verified, never assumed (increment 12): a FROM
+  reference whose written name matches a CTE that semguard's own
+  path-based visibility sees from the referencing scope must be bound to
+  that CTE - never to a same-named catalog table or synonym - and a bound
+  CTE must itself be visible. Any disagreement with the SQL front-end's
+  scope map is refused fail-closed: the binding comes either from a
+  front-end that agrees with the visibility model, or not at all;
 - unqualified columns must resolve to exactly one source, else
   AMBIGUOUS_COLUMN / UNKNOWN_COLUMN;
 - lineage: every column resolves to ultimate catalog columns through
@@ -232,6 +239,39 @@ class _MScope:
     def source_keys(self, use: ColumnUse) -> tuple[str, str]:
         """Identity of the source a use resolved to: (scope path, source key)."""
         return (use.resolved_scope_path, use.source_key or "")
+
+
+def _visible_cte_declarant(m: _MScope, requested: str) -> str | None:
+    """Path of the scope declaring the innermost CTE ``requested`` visible from ``m``.
+
+    The same visibility relation the synonym rule freezes (increment 11):
+    a CTE is visible exactly from its declaring scope and everything below
+    it, the innermost declaration of a name winning. CTEs declared by the
+    WITH of ``m`` itself come first, then each ancestor's in order.
+    """
+    cur: _MScope | None = m
+    while cur is not None:
+        for child in cur.children:
+            if child.kind == "cte" and child.cte_name == requested:
+                return cur.path
+        cur = cur.parent
+    return None
+
+
+def _anchor_branch_of(m: _MScope) -> _MScope | None:
+    """The enclosing CTE node when ``m`` is its first (anchor) union branch.
+
+    PostgreSQL: the anchor term of WITH RECURSIVE never sees the recursive
+    working table, so a same-named reference inside the anchor binds to the
+    real catalog table (UNKNOWN_TABLE if none is declared - fail-closed).
+    """
+    parent = m.parent
+    if parent is None or parent.kind != "cte":
+        return None
+    branches = [c for c in parent.children if c.kind == "setop_branch"]
+    if not branches or branches[0] is not m:
+        return None
+    return parent
 
 
 class _Analyzer:
@@ -705,6 +745,33 @@ class _Analyzer:
         if target_node is not None and not anchor_self:
             kind: SourceKind = "cte" if target_node.kind in ("cte", "setop_branch") else "derived"
             name = (target_node.cte_name or key) if kind == "cte" else key
+            if target_node.kind == "cte" and target_node.cte_name is None:
+                raise self._fail(
+                    ViolationCode.INTERNAL_ERROR,
+                    f"the CTE bound to source {key!r} carries no declared name",
+                    "this is a semguard bug; please report it",
+                    m.path,
+                )
+            # A synthetic working-table scope (a recursive CTE's branch node,
+            # kind 'setop_branch') is not a named CTE: only real 'cte' nodes
+            # can be cross-checked against the visibility model.
+            if (
+                target_node.kind == "cte"
+                and _visible_cte_declarant(m, target_node.cte_name or "")
+                != target_node.path.rpartition("/cte:")[0]
+            ):
+                # Reverse divergence (increment 12): the front-end bound the
+                # reference to a CTE semguard's own visibility model does not
+                # see from here (a sibling scope's CTE, say). Analysing the
+                # wrong source's lineage would read as fail-open, so refuse.
+                raise self._fail(
+                    ViolationCode.INTERNAL_ERROR,
+                    f"resolution divergence: source {key!r} was bound to the CTE "
+                    f"{target_node.cte_name!r}, which is not visible from scope "
+                    f"{m.path!r}",
+                    "this is a semguard bug; please report it",
+                    m.path,
+                )
             alias = node.args.get("alias")
             columns: tuple[str, ...] = ()
             if alias is not None and alias.args.get("columns"):
@@ -763,6 +830,30 @@ class _Analyzer:
                 "move the CTE definition before its first use",
                 m.path,
             )
+        visible_declarant = _visible_cte_declarant(m, requested)
+        if visible_declarant is not None:
+            # Forward divergence (increment 12): a CTE named `requested` is
+            # visible from here per semguard's path model, yet the front-end
+            # left the reference unbound - so the fall-through below would
+            # silently bind a same-named catalog table or synonym instead of
+            # the CTE the database would actually read (fail-open). Refuse
+            # unless the reference is the anchor of a WITH RECURSIVE, which
+            # PostgreSQL deliberately binds to the real table.
+            anchor = _anchor_branch_of(m)
+            if not (
+                anchor is not None
+                and anchor.cte_name == requested
+                and cte_ctx is not None
+                and cte_ctx.recursive
+            ):
+                raise self._fail(
+                    ViolationCode.INTERNAL_ERROR,
+                    f"resolution divergence: the visible CTE {requested!r} "
+                    f"(declared in scope {visible_declarant!r}) was not bound to "
+                    f"source {key!r}",
+                    "this is a semguard bug; please report it",
+                    m.path,
+                )
         if table_def is None:
             raise self._fail(
                 ViolationCode.UNKNOWN_TABLE,

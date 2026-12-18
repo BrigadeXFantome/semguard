@@ -18,9 +18,10 @@ Verdicts: `ALLOW`, `REWRITE`, `CLARIFY`, `APPROVAL_REQUIRED`, `REJECT` (fail-clo
 | 9 | V0.1 close-out: end-to-end usage example (tested by the release suite), public API at the package top level, approval red-team hardening (canonical-epoch tokens) + 19 out-of-tree probes, tag v0.1.0 | done |
 | 10 | OFFSET guard `R-OFFSET-001` (per-scope deep-window check, `max_offset` policy, additive wrapper shapes fail-closed, wrapper-clause transplant in the rewriter), tag v0.2.0 | done |
 | 11 | Table synonyms `R-SYN-001` (catalog-declared, mono-target by construction; parser resolves to the canonical table, `SYNONYM_COLLISION` refusals for taken keys / twins / CTE captures / correlated captures; AST rename of the reference, name-qualifications and qualified stars) | done |
+| 12 | CTE-first binding closed out: the increment-11 "aliased CTE binds to the table" debt disproven (32 probe forms, sqlglot 30.40 and 30.41), the contract frozen (C1–C4 suite) and a divergence net wired into the parser (own path-based visibility, cross-checked both ways, recursive-anchor exception) | done |
 
 Foundation verified (Python 3.12, pydantic 2.14, PyYAML 6.0.5, sqlglot 30.41,
-pytest 9.2): 711 tests green, `ruff check .` clean, `mypy src` (strict) clean.
+pytest 9.2): 750 tests green, `ruff check .` clean, `mypy src` (strict) clean.
 Rule red-team: 13/13 independent probes blocked or rewritable, 0 fail-open;
 parser red-team regression: 26/26 still fail-closed; rewriter red-team:
 36/36 independent probes converge (loop clean, idempotent, injection-safe
@@ -624,11 +625,79 @@ python examples/end_to_end.py   # five-verdict walkthrough on a frozen clock
   guards intact) and the release suite freezes it.
 - **Known limits (V0.2, deliberate)**: renaming cannot see through a
   catalog that redefines a synonym at runtime (the catalog is immutable
-  and the MAC-bound approval flow already refuses world drift); and the
-  parser binds an ALIASED FROM reference (`WITH orders AS (...) SELECT *
-  FROM orders o`) to the TABLE, not to the visible CTE - a latent V0.1
-  modelling gap this increment's CTE-capture refusal keeps unreachable
-  through synonyms, but which deserves its own parser fix (bind the FROM
-  by its written name against visible CTEs first, aliased or not) in a
-  later increment. Everything a rename touches re-enters the guard
-  canonically: 29 red-team probes, 0 fail-open.
+  and the MAC-bound approval flow already refuses world drift). The
+  parser-binding claim recorded here in increment 11 (an ALIASED FROM
+  reference binding to the TABLE instead of the visible CTE) turned out
+  to be a misdiagnosis, closed out with evidence by increment 12.
+  Everything a rename touches re-enters the guard canonically:
+  29 red-team probes, 0 fail-open.
+
+## Decisions log (V0.2, increment 12 — CTE-first binding closed out)
+
+- **The debt was disproven before it was fixed.** The increment-11 note
+  recorded a latent V0.1 gap: an ALIASED FROM reference
+  (`WITH orders AS (...) SELECT * FROM orders o`) allegedly binding to
+  the catalog table instead of the visible CTE. A 32-form probe battery
+  (bare, aliased, `AS`, quoted, quoted exact-case, alias-equals-CTE-name,
+  stars, JOIN/comma, subqueries, a CTE declared inside a subquery, second
+  CTEs, UNION branches, correlated and EXISTS subqueries, the
+  parenthesised envelope, WITH RECURSIVE anchors and working tables,
+  nested same-named CTEs, a CTE shadowing a declared synonym) ran against
+  BOTH sqlglot 30.40 (the V0.1 foundation) and 30.41: every visible CTE
+  binds CTE-first, aliased or not, including the query from the note. The
+  two V0.1 refusals that read like the gap (a quoted mixed-case alias, an
+  anchor reading a column its real table lacks) are PostgreSQL-correct
+  fail-closed behaviour. The claim is withdrawn in the increment-11
+  entry above.
+- **What the investigation did reveal: the binding was borrowed.** The
+  parser trusted the SQL front-end's scope map to decide that a FROM
+  reference means the visible CTE and not a same-named catalog table or
+  synonym - while the dependency pin spans many sqlglot versions
+  (`sqlglot>=25`) whose scope-map semantics are not contractual. Two
+  fail-open directions existed: a future front-end that stops surfacing
+  a visible CTE would silently bind the catalog table or synonym the
+  database would never read, and one that surfaces a NOT-visible CTE (a
+  sibling subquery's) would analyse the wrong lineage entirely.
+- **The net (fail-closed, both ways).** `_make_source` now computes
+  semguard's own visibility - `_visible_cte_declarant`, the same
+  path-based relation the synonym rule already froze: a CTE is visible
+  exactly from its declaring scope and below, innermost declaration
+  winning - and cross-checks every FROM source against it. Forward: a
+  visible CTE left unbound by the front-end is refused with
+  INTERNAL_ERROR rather than falling through to the catalog, unless the
+  reference is the anchor of a WITH RECURSIVE (`_anchor_branch_of`:
+  the anchor branch of the CTE it names), which PostgreSQL deliberately
+  binds to the real table. Reverse: a reference bound to a CTE node that
+  semguard's model cannot see from the referencing scope is refused the
+  same way, and so is a bound CTE carrying no declared name. Synthetic
+  working-table scopes (recursive branch nodes) are excluded by design -
+  they are not named CTEs. Divergences are dead on both verified sqlglot
+  versions: the net is exercised white-box on the helpers and
+  end-to-end through the recursive-anchor path, which really walks it.
+- **The contract is frozen, not assumed.**
+  `tests/test_parser_cte_binding.py` (39 tests) gels the semantics the
+  guard must never regress on, whatever the front-end does next: C1 a
+  visible CTE shadows the catalog table (19 reference forms, with exact
+  binding, lineage and `tables_read` assertions); C2 a subquery's CTE is
+  invisible outside it and the innermost of two same-named declarations
+  wins; C3 a WITH RECURSIVE anchor binds the real table (aliased and
+  bare) while the recursive branch reads the working table; C4 the
+  refusal family stays fail-closed (schema-qualified references,
+  self-reference without RECURSIVE, forward references, quoted-case
+  aliases) and a CTE shadowing a declared synonym wins without ever
+  triggering a rename. The engine red-team freezes the exposure the debt
+  was really about: a PII column renamed through a shadowing CTE still
+  REJECTs through lineage (`users.email` inside the CTE body), tenant
+  filters are injected into the CTE body - never the outer scope - and a
+  tenant-filtered CTE needs no outer tenant rewrite.
+- **Known limits (deliberate)**: the net refuses rather than repairs - a
+  divergence means the front-end's resolution semantics changed, and
+  silently repairing them would re-implement a resolver behind the
+  guard's back; the refusal is actionable ("this is a semguard bug;
+  please report it") and the release suite re-verifies everything on the
+  versions the foundation pins. Nested-WITH self/forward-reference rules
+  remain innermost-enclosing-CTE only (the V0.1 simplification,
+  unchanged by this increment). Everything re-enters the guard
+  canonically: 750 tests green, 32 out-of-tree probe forms, 0 fail-open -
+  and the sealed archive's full suite was re-run green from its own
+  extracted copy on BOTH front-ends (sqlglot 30.40 and 30.41).
