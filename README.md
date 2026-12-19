@@ -3,7 +3,7 @@
 Deterministic validation layer between AI agents and their executors (SQL first).
 Verdicts: `ALLOW`, `REWRITE`, `CLARIFY`, `APPROVAL_REQUIRED`, `REJECT` (fail-closed).
 
-## Status: V0.2 in progress (tag v0.2.0)
+## Status: V0.2 closed (version 0.2.0, final seal `semguard-v0.2.0-final.zip`)
 
 | Increment | Content | State |
 |---|---|---|
@@ -21,9 +21,10 @@ Verdicts: `ALLOW`, `REWRITE`, `CLARIFY`, `APPROVAL_REQUIRED`, `REJECT` (fail-clo
 | 12 | CTE-first binding closed out: the increment-11 "aliased CTE binds to the table" debt disproven (32 probe forms, sqlglot 30.40 and 30.41), the contract frozen (C1–C4 suite) and a divergence net wired into the parser (own path-based visibility, cross-checked both ways, recursive-anchor exception) | done |
 | 13 | `GuardPolicy` declarative escalation triggers: `approval_roles` (exact, case-sensitive), `approval_cost_over` (frozen additive cost model v1), `approval_on_star_select`; strict standalone YAML policy loader (`semguard.policy`); `recursive_anchor_path` wired in the parser | done |
 | 14 | One-time-use approvals: `approval_one_time_use` policy switch, host-owned `ApprovalRegistry` protocol (`claim` = atomic test-and-set on the token fingerprint), `APPROVAL_REPLAY` refusal, claim-last ordering (only executable SQL consumes, denials and refusals never do), shipped `InMemoryApprovalRegistry`, example policy + end-to-end demo section | done |
+| 15 | V0.2 close-out: public API surface frozen by the suite (top level + both loader submodules), four cross-feature contracts frozen in-tree (approved ambiguity never executes, armed triggers never relax a rule, refused resumes never burn the token, no per-SQL state), 12-probe cross-feature red-team out of tree (0 fail-open), close-out log, final seal | done |
 
 Foundation verified (Python 3.12, pydantic 2.14, PyYAML 6.0.5, sqlglot 30.41,
-pytest 9.2): 826 tests green, `ruff check .` clean, `mypy src` (strict) clean.
+pytest 9.2): 836 tests green, `ruff check .` clean, `mypy src` (strict) clean.
 Rule red-team: 13/13 independent probes blocked or rewritable, 0 fail-open;
 parser red-team regression: 26/26 still fail-closed; rewriter red-team:
 36/36 independent probes converge (loop clean, idempotent, injection-safe
@@ -893,3 +894,72 @@ python examples/end_to_end.py   # five-verdict walkthrough on a frozen clock
 - Everything re-enters the guard canonically: 826 tests green, 9/9
   red-team probes, `ruff` clean, `mypy --strict` clean, and the sealed
   archive's full suite re-ran green from its own extracted copy.
+
+## Decisions log (V0.2 close-out — increment 15)
+
+- **V0.2 is closed as shipped: no rewrites, no new rules.** The close-out
+  adds NOTHING to the guard's decision surface. It freezes what the five
+  increments promised: the API surface, the cross-feature interactions
+  and the review trail. The two candidate "debts" found by the full
+  review both dissolved on inspection — `load_policy`/`load_catalog`
+  staying in their submodules is the V0.1 convention (loading is host
+  deployment wiring, not guard vocabulary), not an omission; and the
+  release suite already pinned the V0.2 demo end-to-end.
+- **The public API is now frozen by the suite, not by prose.** V0.1
+  claimed "the public API is complete at the package top level" in
+  README English; `tests/test_public_api.py` now pins the exact 25-name
+  top-level `__all__`, asserts every name importable, and freezes both
+  loader submodule surfaces (`semguard.catalog`, `semguard.policy`).
+  Removing a name from the surface is now a failing test in the same
+  commit that breaks a host - a silent regression is no longer
+  possible.
+- **Four cross-feature contracts, frozen in-tree
+  (`tests/test_engine_closeout.py`).** Each increment red-teamed its own
+  feature; nobody had proven the interactions survive together:
+  C1 - a human-approved ambiguity still never executes (the resume
+  re-detects the clarification and the approval goes `APPROVAL_STALE`:
+  increments 7 x 8 x 13); C2 - an armed trigger never relaxes a rule
+  (`SELECT_STAR_SENSITIVE` and `OFFSET_TOO_DEEP` stay REJECT under a
+  policy that only knows how to escalate); C3 - a refused resume never
+  burns the one-time token (resubmitting synonym SQL under a
+  canonical-bytes approval is refused, and the same approval still
+  resumes once: increments 11 x 14); C4 - no per-SQL state (a consumed
+  approval re-escalates the same query as a new request immediately).
+- **Cross-feature red-team (out of tree, 12/12 PASS, 0 fail-open)**: the
+  sweep runs the FULL armed world - example catalog, example policy
+  (bypass + roles + cost 12 + star + one-time-use) and a host registry -
+  the way an operator actually assembles it: REJECT dominating the full
+  armament; the fold's two halves on an ambiguous query (APPROVAL above
+  CLARIFY armed, bare CLARIFY neutral); the approved-ambiguity staleness
+  live; a restricted star refused under its own armed trigger; the
+  synonym chain minted on canonical bytes, consumed exactly once,
+  replayed and refused; the synonym resubmission and the policy
+  tightening both refused WITHOUT burning the token, then resuming
+  cleanly; the post-consumption re-escalation; cost invariance through
+  the rewriter proven on the approval path (the bypass actor's pending
+  SQL carries soft-delete + LIMIT and deliberately NO tenant filter -
+  the un-isolated read is exactly what the human signs); and the
+  verdict census: all five statuses plus both refusal codes observed in
+  one armed pass, determinism byte-for-byte.
+- **The close-out found zero fail-opens and two probe-authoring bugs.**
+  Both failures the sweep hit were the guard refusing correctly: a
+  `SELECT *` on a table with a `restricted` column (R-STAR-001 dominates
+  the armed star trigger) and an armed one-time-use policy without a
+  registry (`APPROVAL_INVALID`, fail-closed by design). The probes were
+  fixed, not the guard - the refusals now live in the frozen contracts.
+- **Known limits carried forward (all deliberate, all documented in
+  their increment logs)**: the cost model counts structure, not data;
+  per-statement guards dilute across requests (rate limiting is host
+  infrastructure); keyset pagination is invisible to a syntactic guard;
+  the in-memory registry forgets on restart; one-time-use is per-TOKEN
+  (identical double mints share a fingerprint); and DML shapes wait for
+  the write-path increments.
+- **V0.3 outlook**: the first executor beyond SQL (an internal-API
+  executor with the same parse -> catalog -> rules -> verdict pipeline),
+  pluggable rule packs, and the DML half of the statement-shape
+  triggers. The guard's posture is unchanged: deterministic AST facts,
+  fail-closed on doubt, every verdict auditable.
+- Everything re-enters the guard canonically one last time for 0.2.0:
+  836 tests green, 12/12 cross-feature probes, `ruff` clean,
+  `mypy --strict` clean, and the final sealed archive's full suite
+  re-ran green from its own extracted copy.
