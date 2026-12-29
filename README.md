@@ -963,3 +963,14 @@ python examples/end_to_end.py   # five-verdict walkthrough on a frozen clock
   836 tests green, 12/12 cross-feature probes, `ruff` clean,
   `mypy --strict` clean, and the final sealed archive's full suite
   re-ran green from its own extracted copy.
+
+
+## License
+
+Apache-2.0 - see [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+## Red-team probes
+
+The adversarial probes written alongside each increment are published in
+[`probes/`](probes/README.md): methodology transparency over secrecy - the
+in-tree suites freeze the contracts, the probes try to break them.
